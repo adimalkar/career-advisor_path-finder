@@ -52,20 +52,74 @@ class CareerDataProcessor:
         # Return the most frequent skills
         return all_skills.value_counts().head(top_n).index.tolist()
 
-    def get_average_salary(self, role_title: str) -> Optional[float]:
-        """Calculates the average salary for a given role based on the EDA dataset."""
+    def get_salary_range(self, role_title: str) -> Dict[str, Optional[float]]:
+        """
+        Calculates minimum, maximum, and average midpoint salaries for a given role based on range estimates.
+        """
         if self.df is None or 'Salary Estimate' not in self.df.columns:
-            return None
+            return {"min": None, "max": None, "midpoint": None}
             
         role_data = self.df[self.df['Job Title'].str.contains(role_title, case=False, na=False)]
-        
         if role_data.empty:
-            return None
+            return {"min": None, "max": None, "midpoint": None}
             
-        # Extract numerical values using regex and calculate mean (assuming '$X0K-$Y0K' format)
-        # This is a simplified extraction; real implementation would depend on exact formatting
         try:
-            salaries = role_data['Salary Estimate'].str.extract(r'\$(\d+)K').astype(float)
-            return round(salaries.mean().item() * 1000, 2)
-        except:
-            return None
+            # Extract both lower and upper bounds: e.g. "$80K-$120K"
+            extracted = role_data['Salary Estimate'].astype(str).str.findall(r'\$(\d+(?:\.\d+)?)K')
+            lowers = []
+            uppers = []
+            for matches in extracted:
+                if len(matches) >= 2:
+                    lowers.append(float(matches[0]) * 1000)
+                    uppers.append(float(matches[1]) * 1000)
+                elif len(matches) == 1:
+                    lowers.append(float(matches[0]) * 1000)
+                    uppers.append(float(matches[0]) * 1000)
+            
+            if not lowers:
+                return {"min": None, "max": None, "midpoint": None}
+                
+            avg_mid = sum((l + u) / 2.0 for l, u in zip(lowers, uppers)) / len(lowers)
+            return {
+                "min": min(lowers),
+                "max": max(uppers),
+                "midpoint": round(avg_mid, 2)
+            }
+        except Exception:
+            return {"min": None, "max": None, "midpoint": None}
+
+    def get_skill_gap_analysis(self, user_skills: List[str], target_role: str, top_n: int = 10) -> Dict[str, Any]:
+        """
+        Compares candidate skills against market demand for a target role.
+        
+        Args:
+            user_skills (List[str]): List of skills possessed by the applicant
+            target_role (str): Target job title
+            top_n (int): Number of benchmark skills to evaluate against
+            
+        Returns:
+            Dict[str, Any]: Matched skills, missing skills to acquire, and readiness score
+        """
+        required_skills = self.get_top_skills_for_role(target_role, top_n=top_n)
+        if not required_skills:
+            return {"readiness_score": 0.0, "matched_skills": [], "missing_skills": []}
+            
+        normalized_user = {s.lower().strip() for s in user_skills}
+        matched = []
+        missing = []
+        
+        for skill in required_skills:
+            if skill.lower().strip() in normalized_user:
+                matched.append(skill)
+            else:
+                missing.append(skill)
+                
+        readiness = round((len(matched) / len(required_skills)) * 100, 1)
+        
+        return {
+            "readiness_score": readiness,
+            "target_role": target_role,
+            "matched_skills": matched,
+            "missing_skills": missing
+        }
+
