@@ -123,3 +123,43 @@ class CareerDataProcessor:
             "missing_skills": missing
         }
 
+    def get_top_hiring_locations(self, role_title: str, top_n: int = 5) -> Dict[str, int]:
+        """
+        Calculates the geographical distribution of hiring opportunities for a target role.
+        """
+        if self.df is None or 'Job Title' not in self.df.columns or 'Location' not in self.df.columns:
+            return {}
+
+        role_data = self.df[self.df['Job Title'].str.contains(role_title, case=False, na=False)]
+        if role_data.empty:
+            return {}
+
+        top_locs = role_data['Location'].dropna().value_counts().head(top_n)
+        return top_locs.to_dict()
+
+    def get_career_trajectory_roadmap(self, current_skills: List[str], target_role: str) -> Dict[str, Any]:
+        """
+        Synthesizes skill gap insights and salary metrics into an actionable career development roadmap.
+        """
+        gap_analysis = self.get_skill_gap_analysis(current_skills, target_role)
+        salary_info = self.get_salary_range(target_role)
+        top_locations = self.get_top_hiring_locations(target_role)
+
+        readiness = gap_analysis["readiness_score"]
+        if readiness >= 80:
+            recommended_phase = "JOB_APPLICATION_READY"
+        elif readiness >= 50:
+            recommended_phase = "ACTIVE_SKILL_BRIDGING"
+        else:
+            recommended_phase = "FOUNDATIONAL_TRAINING"
+
+        return {
+            "target_role": target_role,
+            "readiness_score": readiness,
+            "status": recommended_phase,
+            "priority_skills_to_learn": gap_analysis["missing_skills"][:5],
+            "estimated_salary": salary_info,
+            "top_job_markets": top_locations
+        }
+
+
