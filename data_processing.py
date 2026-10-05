@@ -1,5 +1,5 @@
 import pandas as pd
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Any
 import os
 
 class CareerDataProcessor:
@@ -37,7 +37,7 @@ class CareerDataProcessor:
         Returns:
             List[str]: List of top required skills
         """
-        if self.df is None or 'Job Title' not in self.df.columns or 'Skills' not in self.df.columns:
+        if self.df is None or 'Job Title' not in self.df.columns:
             return []
             
         # Filter for the specific role (case-insensitive partial match)
@@ -46,11 +46,27 @@ class CareerDataProcessor:
         if role_data.empty:
             return []
             
-        # Assuming skills are stored as comma-separated strings
-        all_skills = role_data['Skills'].str.split(',').explode().str.strip()
-        
-        # Return the most frequent skills
-        return all_skills.value_counts().head(top_n).index.tolist()
+        if 'Skills' in role_data.columns:
+            all_skills = role_data['Skills'].dropna().str.split(',').explode().str.strip()
+            return all_skills.value_counts().head(top_n).index.tolist()
+
+        # Support binary skill indicator columns in eda_data.csv
+        skill_indicators = {
+            'python_yn': 'Python',
+            'R_yn': 'R',
+            'spark': 'Spark',
+            'aws': 'AWS',
+            'excel': 'Excel'
+        }
+        skill_counts = {}
+        for col, skill_name in skill_indicators.items():
+            if col in role_data.columns:
+                count = (role_data[col] == 1).sum()
+                if count > 0:
+                    skill_counts[skill_name] = int(count)
+
+        sorted_skills = sorted(skill_counts.items(), key=lambda x: x[1], reverse=True)
+        return [skill for skill, _ in sorted_skills[:top_n]]
 
     def get_salary_range(self, role_title: str) -> Dict[str, Optional[float]]:
         """
@@ -160,6 +176,54 @@ class CareerDataProcessor:
             "priority_skills_to_learn": gap_analysis["missing_skills"][:5],
             "estimated_salary": salary_info,
             "top_job_markets": top_locations
+        }
+
+    def get_industry_distribution(self, role_title: str, top_n: int = 5) -> Dict[str, int]:
+        """
+        Analyzes the distribution of job opportunities across industry sectors for a given role.
+        """
+        if self.df is None or 'Job Title' not in self.df.columns or 'Sector' not in self.df.columns:
+            return {}
+
+        role_data = self.df[self.df['Job Title'].str.contains(role_title, case=False, na=False)]
+        if role_data.empty:
+            return {}
+
+        valid_sectors = role_data['Sector'].dropna()
+        valid_sectors = valid_sectors[~valid_sectors.isin(['-1', '-1.0', 'Unknown', '-'])]
+        return valid_sectors.value_counts().head(top_n).to_dict()
+
+    def get_seniority_breakdown(self, role_title: str) -> Dict[str, Any]:
+        """
+        Computes the breakdown of job postings across seniority levels (e.g. senior, junior, mid-level)
+        along with average compensation per seniority tier.
+        """
+        if self.df is None or 'Job Title' not in self.df.columns:
+            return {"seniority_distribution": {}, "avg_salary_by_seniority": {}}
+
+        role_data = self.df[self.df['Job Title'].str.contains(role_title, case=False, na=False)]
+        if role_data.empty:
+            return {"seniority_distribution": {}, "avg_salary_by_seniority": {}}
+
+        dist: Dict[str, int] = {}
+        salary_by_sen: Dict[str, float] = {}
+
+        if 'seniority' in role_data.columns:
+            sen_counts = role_data['seniority'].dropna().value_counts()
+            dist = {k: int(v) for k, v in sen_counts.items() if str(k) not in ('-1', '-1.0')}
+
+            if 'avg_salary' in role_data.columns:
+                grouped = role_data.groupby('seniority')['avg_salary'].mean()
+                salary_by_sen = {
+                    str(k): round(float(v) * 1000.0, 2)
+                    for k, v in grouped.items()
+                    if str(k) not in ('-1', '-1.0') and pd.notna(v)
+                }
+
+        return {
+            "total_openings": len(role_data),
+            "seniority_distribution": dist,
+            "avg_salary_by_seniority": salary_by_sen
         }
 
 
