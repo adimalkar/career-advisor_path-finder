@@ -1,5 +1,9 @@
 import unittest
-import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pandas as pd
+
 from data_processing import CareerDataProcessor
 
 
@@ -8,6 +12,14 @@ class TestCareerDataProcessor(unittest.TestCase):
     def setUpClass(cls):
         # eda_data.csv is present in repository root
         cls.processor = CareerDataProcessor(data_path="eda_data.csv")
+
+    @staticmethod
+    def _processor_from_rows(rows: list[dict], columns: list[str] | None = None) -> CareerDataProcessor:
+        df = pd.DataFrame(rows, columns=columns)
+        with TemporaryDirectory() as tmpdir:
+            csv_path = Path(tmpdir) / "sample.csv"
+            df.to_csv(csv_path, index=False)
+            return CareerDataProcessor(data_path=str(csv_path))
 
     def test_load_data(self):
         self.assertIsNotNone(self.processor.df)
@@ -37,6 +49,91 @@ class TestCareerDataProcessor(unittest.TestCase):
         self.assertIn("seniority_distribution", breakdown)
         self.assertIn("avg_salary_by_seniority", breakdown)
         self.assertGreater(breakdown["total_openings"], 0)
+
+    def test_literal_role_matching_with_regex_metacharacters(self):
+        proc = self._processor_from_rows([
+            {"Job Title": "C++ Systems Engineer", "Salary Estimate": "$100K-$140K", "Location": "Austin, TX", "Sector": "Tech", "Skills": "C++, Linux"},
+            {"Job Title": "Developer [Remote]", "Salary Estimate": "$90K-$110K", "Location": "Remote", "Sector": "Tech", "Skills": "Python"},
+        ])
+        self.assertEqual(proc.get_top_skills_for_role("C++"), ["C++", "Linux"])
+        self.assertEqual(proc.get_salary_range("C++"), {"min": 100000.0, "max": 140000.0, "midpoint": 120000.0})
+        self.assertEqual(proc.get_top_hiring_locations("Developer [Remote]"), {"Remote": 1})
+        self.assertEqual(proc.get_industry_distribution("Developer [Remote]"), {"Tech": 1})
+
+        # Verify parenthesized titles in eda_data.csv match literally
+        parenthesized = self.processor.get_salary_range("Data Scientist (Actuary, FSA or ASA)")
+        self.assertIsNotNone(parenthesized["min"])
+
+    def test_empty_and_whitespace_role_queries_return_empty_results(self):
+        for query in ("", "   "):
+            self.assertEqual(self.processor.get_top_skills_for_role(query), [])
+            self.assertEqual(self.processor.get_salary_range(query), {"min": None, "max": None, "midpoint": None})
+            self.assertEqual(self.processor.get_top_hiring_locations(query), {})
+            self.assertEqual(self.processor.get_industry_distribution(query), {})
+            self.assertEqual(
+                self.processor.get_seniority_breakdown(query),
+                {"total_openings": 0, "seniority_distribution": {}, "avg_salary_by_seniority": {}},
+            )
+
+        gap = self.processor.get_skill_gap_analysis(["Python"], "NonexistentRoleXYZ")
+        self.assertEqual(
+            gap,
+            {"readiness_score": 0.0, "target_role": "NonexistentRoleXYZ", "matched_skills": [], "missing_skills": []},
+        )
+
+    def test_hourly_and_edge_case_salary_parsing(self):
+        # Real hourly role in eda_data.csv ($17-$24 Per Hour -> $34k-$48k annualized)
+        lab_salary = self.processor.get_salary_range("Medical Lab Scientist")
+        self.assertIsNotNone(lab_salary["min"])
+        self.assertGreater(lab_salary["max"], lab_salary["min"])
+
+        proc = self._processor_from_rows([
+            {"Job Title": "Lab Tech", "Salary Estimate": "$17-$24 Per Hour(Glassdoor est.)"},
+            {"Job Title": "Solo Analyst", "Salary Estimate": "$85k"},
+            {"Job Title": "Bad Estimate", "Salary Estimate": "-1"},
+            {"Job Title": "Missing Estimate", "Salary Estimate": None},
+        ])
+        self.assertEqual(proc.get_salary_range("Lab Tech"), {"min": 34000.0, "max": 48000.0, "midpoint": 41000.0})
+        self.assertEqual(proc.get_salary_range("Solo Analyst"), {"min": 85000.0, "max": 85000.0, "midpoint": 85000.0})
+        self.assertEqual(proc.get_salary_range("Bad Estimate"), {"min": None, "max": None, "midpoint": None})
+        self.assertEqual(proc.get_salary_range("Missing Estimate"), {"min": None, "max": None, "midpoint": None})
+
+    def test_skills_parsing_ignores_blank_tokens_and_non_positive_top_n(self):
+        proc = self._processor_from_rows([
+            {"Job Title": "Data Engineer", "Skills": "Python, , AWS, ,", "Location": "-1", "Sector": "Unknown"},
+            {"Job Title": "Data Engineer", "Skills": "Python, SQL, ", "Location": "Seattle, WA", "Sector": "IT"},
+        ])
+        self.assertEqual(proc.get_top_skills_for_role("Data Engineer", top_n=5), ["Python", "AWS", "SQL"])
+        self.assertEqual(proc.get_top_skills_for_role("Data Engineer", top_n=0), [])
+        self.assertEqual(proc.get_top_skills_for_role("Data Engineer", top_n=-1), [])
+        self.assertEqual(proc.get_top_hiring_locations("Data Engineer", top_n=5), {"Seattle, WA": 1})
+        self.assertEqual(proc.get_industry_distribution("Data Engineer", top_n=5), {"IT": 1})
+
+    def test_empty_dataframe_and_nan_job_titles_handled_safely(self):
+        empty_proc = self._processor_from_rows([], columns=["Job Title", "Salary Estimate", "Location", "Sector"])
+        self.assertEqual(empty_proc.get_top_skills_for_role("Engineer"), [])
+        self.assertEqual(empty_proc.get_salary_range("Engineer"), {"min": None, "max": None, "midpoint": None})
+        self.assertEqual(empty_proc.get_top_hiring_locations("Engineer"), {})
+
+        nan_proc = self._processor_from_rows([{"Job Title": None, "Salary Estimate": "$100K-$120K"}])
+        self.assertEqual(nan_proc.get_salary_range("nan"), {"min": None, "max": None, "midpoint": None})
+
+    def test_skill_gap_and_career_roadmap_phases(self):
+        proc = self._processor_from_rows([
+            {"Job Title": "ML Engineer", "Skills": "Python, PyTorch, Docker, AWS", "Salary Estimate": "$120K-$160K", "Location": "NYC"}
+        ])
+        ready = proc.get_career_trajectory_roadmap(["python", "pytorch", "docker", "aws"], "ML Engineer")
+        self.assertEqual(ready["status"], "JOB_APPLICATION_READY")
+        self.assertEqual(ready["readiness_score"], 100.0)
+
+        bridging = proc.get_career_trajectory_roadmap(["Python", "PyTorch", "  "], "ML Engineer")
+        self.assertEqual(bridging["status"], "ACTIVE_SKILL_BRIDGING")
+        self.assertEqual(bridging["readiness_score"], 50.0)
+        self.assertEqual(bridging["priority_skills_to_learn"], ["Docker", "AWS"])
+
+        foundational = proc.get_career_trajectory_roadmap([], "ML Engineer")
+        self.assertEqual(foundational["status"], "FOUNDATIONAL_TRAINING")
+        self.assertEqual(foundational["readiness_score"], 0.0)
 
 
 if __name__ == "__main__":

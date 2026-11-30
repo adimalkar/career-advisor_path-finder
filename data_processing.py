@@ -1,6 +1,11 @@
-import pandas as pd
-from typing import Dict, List, Optional, Any
+from __future__ import annotations
+
 import os
+import re
+from typing import Any
+
+import pandas as pd
+
 
 class CareerDataProcessor:
     """
@@ -8,152 +13,201 @@ class CareerDataProcessor:
     used by the Career Advisor Path Finder.
     Abstracts pandas operations away from the main Streamlit frontend (hack.py).
     """
+
+    _INVALID_PLACEHOLDERS = frozenset({"-1", "-1.0", "Unknown", "-", ""})
+    _ANNUAL_SALARY_RE = re.compile(r"\$(\d+(?:\.\d+)?)\s*[kK]\b")
+    _DOLLAR_AMOUNT_RE = re.compile(r"\$(\d+(?:\.\d+)?)")
+    _HOURS_PER_YEAR = 2000.0
+
     def __init__(self, data_path: str = "eda_data.csv"):
         self.data_path = data_path
-        self.df = None
+        self.df: pd.DataFrame | None = None
         self._load_data()
 
     def _load_data(self) -> None:
         """Loads the dataset securely with error handling."""
         if not os.path.exists(self.data_path):
             raise FileNotFoundError(f"Required dataset not found at {self.data_path}")
-            
+
         try:
             # Assuming standard CSV format; adjust delimiter if necessary
             self.df = pd.read_csv(self.data_path)
             # Basic cleaning: drop complete duplicates
             self.df.drop_duplicates(inplace=True)
-        except Exception as e:
-            raise RuntimeError(f"Failed to load career dataset: {str(e)}")
+        except (OSError, pd.errors.ParserError, pd.errors.EmptyDataError, UnicodeDecodeError, ValueError) as e:
+            raise RuntimeError(f"Failed to load career dataset: {e!s}") from e
 
-    def get_top_skills_for_role(self, role_title: str, top_n: int = 5) -> List[str]:
+    def _filter_by_role(self, role_title: str) -> pd.DataFrame:
+        """Filters rows by case-insensitive literal substring match on Job Title."""
+        if (
+            self.df is None
+            or self.df.empty
+            or "Job Title" not in self.df.columns
+            or not isinstance(role_title, str)
+        ):
+            return pd.DataFrame()
+
+        query = role_title.strip()
+        if not query:
+            return pd.DataFrame()
+
+        titles = self.df["Job Title"].fillna("").astype(str)
+        return self.df[titles.str.contains(query, case=False, na=False, regex=False)]
+
+    @classmethod
+    def _clean_categorical_counts(cls, series: pd.Series, top_n: int) -> dict[str, int]:
+        """Counts non-empty, non-placeholder categorical values up to top_n."""
+        if top_n <= 0:
+            return {}
+        cleaned = series.dropna().astype(str).str.strip()
+        valid = cleaned[~cleaned.isin(cls._INVALID_PLACEHOLDERS)]
+        counts = valid.value_counts().head(top_n)
+        return {str(k): int(v) for k, v in counts.items()}
+
+    @classmethod
+    def _parse_salary_bounds(cls, estimate: Any) -> tuple[float, float] | None:
+        """Parses annual ($K) or hourly ($/hr) salary range strings into annual dollar bounds."""
+        if pd.isna(estimate):
+            return None
+
+        text = str(estimate).strip()
+        if not text or text in cls._INVALID_PLACEHOLDERS:
+            return None
+
+        matches = cls._ANNUAL_SALARY_RE.findall(text)
+        multiplier = 1000.0
+        if not matches and "per hour" in text.lower():
+            matches = cls._DOLLAR_AMOUNT_RE.findall(text)
+            multiplier = cls._HOURS_PER_YEAR
+
+        if not matches:
+            return None
+
+        first = float(matches[0]) * multiplier
+        if len(matches) >= 2:
+            second = float(matches[1]) * multiplier
+            return (min(first, second), max(first, second))
+        return (first, first)
+
+    def get_top_skills_for_role(self, role_title: str, top_n: int = 5) -> list[str]:
         """
         Extracts the most frequently required skills for a given job title.
-        
+
         Args:
             role_title (str): The target career role (e.g., 'Data Scientist')
             top_n (int): Number of top skills to return
-            
+
         Returns:
-            List[str]: List of top required skills
+            list[str]: List of top required skills
         """
-        if self.df is None or 'Job Title' not in self.df.columns:
+        if top_n <= 0:
             return []
-            
-        # Filter for the specific role (case-insensitive partial match)
-        role_data = self.df[self.df['Job Title'].str.contains(role_title, case=False, na=False)]
-        
+
+        role_data = self._filter_by_role(role_title)
         if role_data.empty:
             return []
-            
-        if 'Skills' in role_data.columns:
-            all_skills = role_data['Skills'].dropna().str.split(',').explode().str.strip()
+
+        if "Skills" in role_data.columns:
+            all_skills = role_data["Skills"].dropna().astype(str).str.split(",").explode().str.strip()
+            all_skills = all_skills[all_skills != ""]
             return all_skills.value_counts().head(top_n).index.tolist()
 
         # Support binary skill indicator columns in eda_data.csv
         skill_indicators = {
-            'python_yn': 'Python',
-            'R_yn': 'R',
-            'spark': 'Spark',
-            'aws': 'AWS',
-            'excel': 'Excel'
+            "python_yn": "Python",
+            "R_yn": "R",
+            "spark": "Spark",
+            "aws": "AWS",
+            "excel": "Excel",
         }
-        skill_counts = {}
+        skill_counts: dict[str, int] = {}
         for col, skill_name in skill_indicators.items():
             if col in role_data.columns:
-                count = (role_data[col] == 1).sum()
+                count = int(pd.to_numeric(role_data[col], errors="coerce").eq(1).sum())
                 if count > 0:
-                    skill_counts[skill_name] = int(count)
+                    skill_counts[skill_name] = count
 
         sorted_skills = sorted(skill_counts.items(), key=lambda x: x[1], reverse=True)
         return [skill for skill, _ in sorted_skills[:top_n]]
 
-    def get_salary_range(self, role_title: str) -> Dict[str, Optional[float]]:
+    def get_salary_range(self, role_title: str) -> dict[str, float | None]:
         """
         Calculates minimum, maximum, and average midpoint salaries for a given role based on range estimates.
         """
-        if self.df is None or 'Salary Estimate' not in self.df.columns:
-            return {"min": None, "max": None, "midpoint": None}
-            
-        role_data = self.df[self.df['Job Title'].str.contains(role_title, case=False, na=False)]
-        if role_data.empty:
-            return {"min": None, "max": None, "midpoint": None}
-            
-        try:
-            # Extract both lower and upper bounds: e.g. "$80K-$120K"
-            extracted = role_data['Salary Estimate'].astype(str).str.findall(r'\$(\d+(?:\.\d+)?)K')
-            lowers = []
-            uppers = []
-            for matches in extracted:
-                if len(matches) >= 2:
-                    lowers.append(float(matches[0]) * 1000)
-                    uppers.append(float(matches[1]) * 1000)
-                elif len(matches) == 1:
-                    lowers.append(float(matches[0]) * 1000)
-                    uppers.append(float(matches[0]) * 1000)
-            
-            if not lowers:
-                return {"min": None, "max": None, "midpoint": None}
-                
-            avg_mid = sum((l + u) / 2.0 for l, u in zip(lowers, uppers)) / len(lowers)
-            return {
-                "min": min(lowers),
-                "max": max(uppers),
-                "midpoint": round(avg_mid, 2)
-            }
-        except Exception:
+        role_data = self._filter_by_role(role_title)
+        if role_data.empty or "Salary Estimate" not in role_data.columns:
             return {"min": None, "max": None, "midpoint": None}
 
-    def get_skill_gap_analysis(self, user_skills: List[str], target_role: str, top_n: int = 10) -> Dict[str, Any]:
+        lowers: list[float] = []
+        uppers: list[float] = []
+        for estimate in role_data["Salary Estimate"]:
+            bounds = self._parse_salary_bounds(estimate)
+            if bounds is not None:
+                low, high = bounds
+                lowers.append(low)
+                uppers.append(high)
+
+        if not lowers:
+            return {"min": None, "max": None, "midpoint": None}
+
+        avg_mid = sum((low + high) / 2.0 for low, high in zip(lowers, uppers)) / len(lowers)
+        return {
+            "min": min(lowers),
+            "max": max(uppers),
+            "midpoint": round(avg_mid, 2),
+        }
+
+    def get_skill_gap_analysis(self, user_skills: list[str], target_role: str, top_n: int = 10) -> dict[str, Any]:
         """
         Compares candidate skills against market demand for a target role.
-        
+
         Args:
-            user_skills (List[str]): List of skills possessed by the applicant
+            user_skills (list[str]): List of skills possessed by the applicant
             target_role (str): Target job title
             top_n (int): Number of benchmark skills to evaluate against
-            
+
         Returns:
-            Dict[str, Any]: Matched skills, missing skills to acquire, and readiness score
+            dict[str, Any]: Matched skills, missing skills to acquire, and readiness score
         """
         required_skills = self.get_top_skills_for_role(target_role, top_n=top_n)
         if not required_skills:
-            return {"readiness_score": 0.0, "matched_skills": [], "missing_skills": []}
-            
-        normalized_user = {s.lower().strip() for s in user_skills}
+            return {
+                "readiness_score": 0.0,
+                "target_role": target_role,
+                "matched_skills": [],
+                "missing_skills": [],
+            }
+
+        normalized_user = {s.lower().strip() for s in user_skills if isinstance(s, str) and s.strip()}
         matched = []
         missing = []
-        
+
         for skill in required_skills:
             if skill.lower().strip() in normalized_user:
                 matched.append(skill)
             else:
                 missing.append(skill)
-                
+
         readiness = round((len(matched) / len(required_skills)) * 100, 1)
-        
+
         return {
             "readiness_score": readiness,
             "target_role": target_role,
             "matched_skills": matched,
-            "missing_skills": missing
+            "missing_skills": missing,
         }
 
-    def get_top_hiring_locations(self, role_title: str, top_n: int = 5) -> Dict[str, int]:
+    def get_top_hiring_locations(self, role_title: str, top_n: int = 5) -> dict[str, int]:
         """
         Calculates the geographical distribution of hiring opportunities for a target role.
         """
-        if self.df is None or 'Job Title' not in self.df.columns or 'Location' not in self.df.columns:
+        role_data = self._filter_by_role(role_title)
+        if role_data.empty or "Location" not in role_data.columns:
             return {}
 
-        role_data = self.df[self.df['Job Title'].str.contains(role_title, case=False, na=False)]
-        if role_data.empty:
-            return {}
+        return self._clean_categorical_counts(role_data["Location"], top_n)
 
-        top_locs = role_data['Location'].dropna().value_counts().head(top_n)
-        return top_locs.to_dict()
-
-    def get_career_trajectory_roadmap(self, current_skills: List[str], target_role: str) -> Dict[str, Any]:
+    def get_career_trajectory_roadmap(self, current_skills: list[str], target_role: str) -> dict[str, Any]:
         """
         Synthesizes skill gap insights and salary metrics into an actionable career development roadmap.
         """
@@ -175,55 +229,52 @@ class CareerDataProcessor:
             "status": recommended_phase,
             "priority_skills_to_learn": gap_analysis["missing_skills"][:5],
             "estimated_salary": salary_info,
-            "top_job_markets": top_locations
+            "top_job_markets": top_locations,
         }
 
-    def get_industry_distribution(self, role_title: str, top_n: int = 5) -> Dict[str, int]:
+    def get_industry_distribution(self, role_title: str, top_n: int = 5) -> dict[str, int]:
         """
         Analyzes the distribution of job opportunities across industry sectors for a given role.
         """
-        if self.df is None or 'Job Title' not in self.df.columns or 'Sector' not in self.df.columns:
+        role_data = self._filter_by_role(role_title)
+        if role_data.empty or "Sector" not in role_data.columns:
             return {}
 
-        role_data = self.df[self.df['Job Title'].str.contains(role_title, case=False, na=False)]
-        if role_data.empty:
-            return {}
+        return self._clean_categorical_counts(role_data["Sector"], top_n)
 
-        valid_sectors = role_data['Sector'].dropna()
-        valid_sectors = valid_sectors[~valid_sectors.isin(['-1', '-1.0', 'Unknown', '-'])]
-        return valid_sectors.value_counts().head(top_n).to_dict()
-
-    def get_seniority_breakdown(self, role_title: str) -> Dict[str, Any]:
+    def get_seniority_breakdown(self, role_title: str) -> dict[str, Any]:
         """
         Computes the breakdown of job postings across seniority levels (e.g. senior, junior, mid-level)
         along with average compensation per seniority tier.
         """
-        if self.df is None or 'Job Title' not in self.df.columns:
-            return {"seniority_distribution": {}, "avg_salary_by_seniority": {}}
-
-        role_data = self.df[self.df['Job Title'].str.contains(role_title, case=False, na=False)]
+        role_data = self._filter_by_role(role_title)
         if role_data.empty:
-            return {"seniority_distribution": {}, "avg_salary_by_seniority": {}}
+            return {
+                "total_openings": 0,
+                "seniority_distribution": {},
+                "avg_salary_by_seniority": {},
+            }
 
-        dist: Dict[str, int] = {}
-        salary_by_sen: Dict[str, float] = {}
+        dist: dict[str, int] = {}
+        salary_by_sen: dict[str, float] = {}
 
-        if 'seniority' in role_data.columns:
-            sen_counts = role_data['seniority'].dropna().value_counts()
-            dist = {k: int(v) for k, v in sen_counts.items() if str(k) not in ('-1', '-1.0')}
+        if "seniority" in role_data.columns:
+            sen_counts = role_data["seniority"].dropna().value_counts()
+            dist = {str(k): int(v) for k, v in sen_counts.items() if str(k) not in ("-1", "-1.0")}
 
-            if 'avg_salary' in role_data.columns:
-                grouped = role_data.groupby('seniority')['avg_salary'].mean()
+            if "avg_salary" in role_data.columns:
+                numeric_salaries = pd.to_numeric(role_data["avg_salary"], errors="coerce")
+                grouped = numeric_salaries.groupby(role_data["seniority"]).mean()
                 salary_by_sen = {
                     str(k): round(float(v) * 1000.0, 2)
                     for k, v in grouped.items()
-                    if str(k) not in ('-1', '-1.0') and pd.notna(v)
+                    if str(k) not in ("-1", "-1.0") and pd.notna(v)
                 }
 
         return {
             "total_openings": len(role_data),
             "seniority_distribution": dist,
-            "avg_salary_by_seniority": salary_by_sen
+            "avg_salary_by_seniority": salary_by_sen,
         }
 
 
