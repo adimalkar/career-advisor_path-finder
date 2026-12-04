@@ -17,6 +17,7 @@ class CareerDataProcessor:
     _INVALID_PLACEHOLDERS = frozenset({"-1", "-1.0", "Unknown", "-", ""})
     _ANNUAL_SALARY_RE = re.compile(r"\$(\d+(?:\.\d+)?)\s*[kK]\b")
     _DOLLAR_AMOUNT_RE = re.compile(r"\$(\d+(?:\.\d+)?)")
+    _ANNUAL_MULTIPLIER = 1000.0
     _HOURS_PER_YEAR = 2000.0
 
     def __init__(self, data_path: str = "eda_data.csv"):
@@ -55,13 +56,17 @@ class CareerDataProcessor:
         return self.df[titles.str.contains(query, case=False, na=False, regex=False)]
 
     @classmethod
+    def _clean_categorical_series(cls, series: pd.Series) -> pd.Series:
+        """Normalizes non-null categorical strings and filters placeholder values."""
+        cleaned = series.dropna().astype(str).str.strip()
+        return cleaned[~cleaned.isin(cls._INVALID_PLACEHOLDERS)]
+
+    @classmethod
     def _clean_categorical_counts(cls, series: pd.Series, top_n: int) -> dict[str, int]:
         """Counts non-empty, non-placeholder categorical values up to top_n."""
         if top_n <= 0:
             return {}
-        cleaned = series.dropna().astype(str).str.strip()
-        valid = cleaned[~cleaned.isin(cls._INVALID_PLACEHOLDERS)]
-        counts = valid.value_counts().head(top_n)
+        counts = cls._clean_categorical_series(series).value_counts().head(top_n)
         return {str(k): int(v) for k, v in counts.items()}
 
     @classmethod
@@ -75,7 +80,7 @@ class CareerDataProcessor:
             return None
 
         matches = cls._ANNUAL_SALARY_RE.findall(text)
-        multiplier = 1000.0
+        multiplier = cls._ANNUAL_MULTIPLIER
         if not matches and "per hour" in text.lower():
             matches = cls._DOLLAR_AMOUNT_RE.findall(text)
             multiplier = cls._HOURS_PER_YEAR
@@ -242,10 +247,44 @@ class CareerDataProcessor:
 
         return self._clean_categorical_counts(role_data["Sector"], top_n)
 
+    @classmethod
+    def _extract_annual_salaries(cls, role_data: pd.DataFrame) -> pd.Series:
+        """Extracts per-row annual dollar salaries from avg_salary (handling hourly roles) or Salary Estimate."""
+        annual_salaries = pd.Series(float("nan"), index=role_data.index, dtype="float64")
+
+        if "avg_salary" in role_data.columns:
+            numeric_salaries = pd.to_numeric(role_data["avg_salary"], errors="coerce")
+            numeric_salaries = numeric_salaries.where(numeric_salaries > 0)
+
+            is_hourly = pd.Series(False, index=role_data.index, dtype=bool)
+            if "hourly" in role_data.columns:
+                is_hourly |= pd.to_numeric(role_data["hourly"], errors="coerce").eq(1)
+            if "Salary Estimate" in role_data.columns:
+                is_hourly |= (
+                    role_data["Salary Estimate"]
+                    .fillna("")
+                    .astype(str)
+                    .str.contains("per hour", case=False, regex=False)
+                )
+
+            multipliers = pd.Series(cls._ANNUAL_MULTIPLIER, index=role_data.index, dtype="float64")
+            multipliers = multipliers.where(~is_hourly, cls._HOURS_PER_YEAR)
+            annual_salaries = numeric_salaries * multipliers
+
+        if "Salary Estimate" in role_data.columns:
+            missing_mask = annual_salaries.isna()
+            if missing_mask.any():
+                parsed_bounds = role_data.loc[missing_mask, "Salary Estimate"].apply(cls._parse_salary_bounds)
+                annual_salaries.loc[missing_mask] = parsed_bounds.apply(
+                    lambda bounds: (bounds[0] + bounds[1]) / 2.0 if bounds is not None else float("nan")
+                )
+
+        return annual_salaries
+
     def get_seniority_breakdown(self, role_title: str) -> dict[str, Any]:
         """
         Computes the breakdown of job postings across seniority levels (e.g. senior, junior, mid-level)
-        along with average compensation per seniority tier.
+        along with average annualized compensation per seniority tier.
         """
         role_data = self._filter_by_role(role_title)
         if role_data.empty:
@@ -259,16 +298,19 @@ class CareerDataProcessor:
         salary_by_sen: dict[str, float] = {}
 
         if "seniority" in role_data.columns:
-            sen_counts = role_data["seniority"].dropna().value_counts()
-            dist = {str(k): int(v) for k, v in sen_counts.items() if str(k) not in ("-1", "-1.0")}
+            valid_seniority = self._clean_categorical_series(role_data["seniority"])
+            sen_counts = valid_seniority.value_counts()
+            dist = {str(k): int(v) for k, v in sen_counts.items()}
 
-            if "avg_salary" in role_data.columns:
-                numeric_salaries = pd.to_numeric(role_data["avg_salary"], errors="coerce")
-                grouped = numeric_salaries.groupby(role_data["seniority"]).mean()
+            if not valid_seniority.empty and (
+                "avg_salary" in role_data.columns or "Salary Estimate" in role_data.columns
+            ):
+                annual_salaries = self._extract_annual_salaries(role_data)
+                grouped = annual_salaries.loc[valid_seniority.index].groupby(valid_seniority).mean()
                 salary_by_sen = {
-                    str(k): round(float(v) * 1000.0, 2)
+                    str(k): round(float(v), 2)
                     for k, v in grouped.items()
-                    if str(k) not in ("-1", "-1.0") and pd.notna(v)
+                    if pd.notna(v)
                 }
 
         return {
