@@ -135,6 +135,71 @@ class TestCareerDataProcessor(unittest.TestCase):
         self.assertEqual(foundational["status"], "FOUNDATIONAL_TRAINING")
         self.assertEqual(foundational["readiness_score"], 0.0)
 
+    def test_seniority_breakdown_annualizes_hourly_roles_on_dataset(self):
+        lab_salary = self.processor.get_salary_range("Medical Lab Scientist")
+        lab_breakdown = self.processor.get_seniority_breakdown("Medical Lab Scientist")
+        self.assertEqual(lab_breakdown["seniority_distribution"], {"na": 4})
+        self.assertEqual(lab_breakdown["avg_salary_by_seniority"], {"na": lab_salary["midpoint"]})
+
+        analyst_salary = self.processor.get_salary_range("Data Analyst")
+        analyst_breakdown = self.processor.get_seniority_breakdown("Data Analyst")
+        weighted_avg = sum(
+            analyst_breakdown["avg_salary_by_seniority"][tier] * count
+            for tier, count in analyst_breakdown["seniority_distribution"].items()
+        ) / analyst_breakdown["total_openings"]
+        self.assertAlmostEqual(weighted_avg, analyst_salary["midpoint"], places=1)
+
+    def test_seniority_breakdown_handles_hourly_fallbacks_and_placeholders(self):
+        proc = self._processor_from_rows([
+            {"Job Title": "Lab Analyst", "seniority": " senior ", "avg_salary": 25.0, "hourly": 1, "Salary Estimate": "$20-$30 Per Hour"},
+            {"Job Title": "Lab Analyst", "seniority": "senior", "avg_salary": -1, "hourly": 0, "Salary Estimate": "$100K-$120K"},
+            {"Job Title": "Lab Analyst", "seniority": "jr", "avg_salary": None, "hourly": 0, "Salary Estimate": "$60K-$80K"},
+            {"Job Title": "Lab Analyst", "seniority": "Unknown", "avg_salary": 90.0, "hourly": 0, "Salary Estimate": "$80K-$100K"},
+            {"Job Title": "Lab Analyst", "seniority": "-", "avg_salary": 90.0, "hourly": 0, "Salary Estimate": "$80K-$100K"},
+            {"Job Title": "Lab Analyst", "seniority": None, "avg_salary": 90.0, "hourly": 0, "Salary Estimate": "$80K-$100K"},
+        ])
+        breakdown = proc.get_seniority_breakdown("Lab Analyst")
+        self.assertEqual(breakdown["total_openings"], 6)
+        self.assertEqual(breakdown["seniority_distribution"], {"senior": 2, "jr": 1})
+        self.assertEqual(
+            breakdown["avg_salary_by_seniority"],
+            {"senior": 80000.0, "jr": 70000.0},
+        )
+
+        # Infer hourly from Salary Estimate when hourly column is absent, and fall back when avg_salary column is absent
+        inferred_hourly_proc = self._processor_from_rows([
+            {"Job Title": "Clinic Tech", "seniority": "jr", "avg_salary": 20.0, "Salary Estimate": "$15-$25 Per Hour"},
+        ])
+        self.assertEqual(
+            inferred_hourly_proc.get_seniority_breakdown("Clinic Tech")["avg_salary_by_seniority"],
+            {"jr": 40000.0},
+        )
+
+        no_avg_col_proc = self._processor_from_rows([
+            {"Job Title": "Clinic Tech", "seniority": "senior", "Salary Estimate": "$90K-$110K"},
+            {"Job Title": "Clinic Tech", "seniority": "jr", "Salary Estimate": "-1"},
+        ])
+        self.assertEqual(
+            no_avg_col_proc.get_seniority_breakdown("Clinic Tech"),
+            {
+                "total_openings": 2,
+                "seniority_distribution": {"senior": 1, "jr": 1},
+                "avg_salary_by_seniority": {"senior": 100000.0},
+            },
+        )
+
+        no_salary_cols_proc = self._processor_from_rows([
+            {"Job Title": "Clinic Tech", "seniority": "senior"},
+        ])
+        self.assertEqual(
+            no_salary_cols_proc.get_seniority_breakdown("Clinic Tech"),
+            {
+                "total_openings": 1,
+                "seniority_distribution": {"senior": 1},
+                "avg_salary_by_seniority": {},
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
