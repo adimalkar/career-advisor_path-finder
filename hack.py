@@ -1,11 +1,17 @@
 
-import streamlit as st
-import json
-import boto3
 import hashlib
-import pandas as pd
-import matplotlib.pyplot as plt
+import json
+import os
 from datetime import datetime
+
+import boto3
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+import streamlit as st
+
+from data_processing import CareerDataProcessor
 
 # Initialize AWS Bedrock client
 bedrock = boto3.client(
@@ -167,45 +173,44 @@ def generate_visualization_data(prompt):
 #         return "\n".join([para.text for para in doc.paragraphs])
 #     return uploaded_file.getvalue().decode("utf-8")
 
-import pandas as pd
-import matplotlib.pyplot as plt
-import numpy as np
-import seaborn as sns
-import streamlit as st
-
 # Load CSV file
-file_path = "/content/eda_data.csv"
-df = pd.read_csv(file_path)
-
-
+_default_csv = os.path.join(os.path.dirname(os.path.abspath(__file__)), "eda_data.csv")
+file_path = _default_csv if os.path.exists(_default_csv) else "/content/eda_data.csv"
+processor = CareerDataProcessor(data_path=file_path)
+df = processor.df
 
 # Ensure salary columns are numeric
-df['min_salary'] = pd.to_numeric(df['min_salary'], errors='coerce')
-df['max_salary'] = pd.to_numeric(df['max_salary'], errors='coerce')
-df['avg_salary'] = pd.to_numeric(df['avg_salary'], errors='coerce')
+for col in ("min_salary", "max_salary", "avg_salary"):
+    if col in df.columns:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
 
-import numpy as np
-import matplotlib.pyplot as plt
-import streamlit as st
-import pandas as pd
 
 def skill_assessment_radar(user_data, df):
     skills = ['python_yn', 'R_yn', 'spark', 'aws', 'excel']  # Skills from dataset
+    skill_labels = ['Python', 'R', 'Spark', 'AWS', 'Excel']
 
     # User's skill proficiency levels (0-10 scale)
+    user_skill_set = {s.lower() for s in user_data.get('skills', [])}
     user_skills = {
-        'python_yn': 8 if 'Python' in user_data['skills'] else 3,
-        'R_yn': 6 if 'R' in user_data['skills'] else 3,
-        'spark': 7 if 'Spark' in user_data['skills'] else 3,
-        'aws': 9 if 'AWS' in user_data['skills'] else 2,
-        'excel': 7 if 'Excel' in user_data['skills'] else 3
+        'python_yn': 8 if 'python' in user_skill_set else 3,
+        'R_yn': 6 if 'r' in user_skill_set else 3,
+        'spark': 7 if 'spark' in user_skill_set or 'pyspark' in user_skill_set else 3,
+        'aws': 9 if 'aws' in user_skill_set else 2,
+        'excel': 7 if 'excel' in user_skill_set else 3,
     }
 
-    # Filter dataset for same job role
-    role_df = df[df['Job Title'] == user_data['current_role']]
+    # Filter dataset for matching job role (case-insensitive substring match)
+    role_df = df[df['Job Title'].fillna('').str.contains(user_data.get('current_role', ''), case=False, regex=False)]
+    if role_df.empty:
+        st.warning("📢 No matching job postings found for your role to compute industry benchmarks.")
+        return
 
     # Compute mean industry skill levels (1 if skill present, 0 otherwise)
-    industry_means = role_df[skills].mean() * 10  # Scale to 0-10
+    skill_masks = CareerDataProcessor._extract_skill_masks(role_df)
+    industry_means = {
+        col: (float(skill_masks[label].mean()) * 10.0 if label in skill_masks else 0.0)
+        for col, label in zip(skills, skill_labels)
+    }
 
     # Prepare data for plotting
     user_scores = [user_skills[skill] for skill in skills]
@@ -226,7 +231,7 @@ def skill_assessment_radar(user_data, df):
     ax.fill(angles, industry_scores, alpha=0.15, color='r')
 
     ax.set_xticks(angles[:-1])
-    ax.set_xticklabels(['Python', 'R', 'Spark', 'AWS', 'Excel'])
+    ax.set_xticklabels(skill_labels)
     ax.set_title(f"{user_data['current_role']} Skill Comparison", size=14)
     ax.legend(loc="upper right")
 
@@ -253,19 +258,26 @@ def salary_projection(user_data):
     st.pyplot(fig)
 
 def location_salary_comparison(user_data, df):
-    
+    if df.empty or 'Location' not in df.columns:
+        st.warning("📢 Coming soon when sufficient data is available!")
+        return
+
     location = user_data['location']
-    location_data = df[df['Location'] == location]
-    
+    normalized_locs = CareerDataProcessor._clean_location_series(df['Location'])
+    matching_idx = normalized_locs[normalized_locs == location].index
+    location_data = df.loc[matching_idx].copy()
+    location_data['annual_salary'] = CareerDataProcessor._extract_annual_salaries(location_data)
+    location_data = location_data.dropna(subset=['annual_salary'])
+    if location_data.empty:
+        st.warning(f"📢 No salary records found for {location}.")
+        return
+
     # Box plot for salary comparison based on location
-    plt.figure(figsize=(10, 6))
-    sns.boxplot(x='Location', y='avg_salary', data=location_data)
-    plt.title(f"Salary Distribution in {location}")
-    plt.ylabel("Average Salary ($)")
-    st.pyplot(plt)
-
-
-
+    fig, ax = plt.subplots(figsize=(10, 6))
+    sns.boxplot(x='Location', y='annual_salary', data=location_data, ax=ax)
+    ax.set_title(f"Salary Distribution in {location}")
+    ax.set_ylabel("Average Annual Salary ($)")
+    st.pyplot(fig)
 
 
 def education_salary_comparison(user_data, df):
@@ -273,30 +285,47 @@ def education_salary_comparison(user_data, df):
         st.warning("📢 Coming soon when sufficient data is available!")
         return
     education = user_data['education']
-    education_data = df[df['education'] == education]
-    
-    # Bar chart comparing salaries based on education level
-    education_salary = education_data.groupby('education')['avg_salary'].mean()
-    
-    education_salary.plot(kind='bar', figsize=(8, 5))
-    plt.title(f"Average Salary by Education Level for {user_data['current_role']}")
-    plt.ylabel("Average Salary ($)")
-    st.pyplot(plt)
+    education_data = df[df['education'] == education].copy()
+    if education_data.empty:
+        st.warning(f"📢 No salary records found for education level: {education}.")
+        return
 
-def skills_vs_salary(user_data, df):
-    if df.empty or not set(user_data['skills']).intersection(df.columns):
+    education_data['annual_salary'] = CareerDataProcessor._extract_annual_salaries(education_data)
+    education_salary = education_data.groupby('education')['annual_salary'].mean().dropna()
+    if education_salary.empty:
         st.warning("📢 Coming soon when sufficient data is available!")
         return
-    skills = user_data['skills']
-    
-    # Create a filter based on skills and salary
-    skill_salary_data = df[df[skills].notnull()]
-    
-    plt.figure(figsize=(10, 6))
-    sns.boxplot(x='skills', y='avg_salary', data=skill_salary_data)
-    plt.title(f"Salary Distribution by Skills for {user_data['current_role']}")
-    plt.ylabel("Average Salary ($)")
-    st.pyplot(plt)
+
+    # Bar chart comparing salaries based on education level
+    fig, ax = plt.subplots(figsize=(8, 5))
+    education_salary.plot(kind='bar', ax=ax)
+    ax.set_title(f"Average Salary by Education Level for {user_data['current_role']}")
+    ax.set_ylabel("Average Annual Salary ($)")
+    st.pyplot(fig)
+
+
+def skills_vs_salary(user_data, df):
+    skills = user_data.get('skills', [])
+    if df.empty or not skills:
+        st.warning("📢 Coming soon when sufficient data is available!")
+        return
+
+    impact = processor.get_skill_salary_impact(user_data.get('current_role', ''), skills=skills)
+    chart_rows = [
+        {"Skill": skill_name, "Average Salary ($)": metrics["with_skill_avg"]}
+        for skill_name, metrics in impact.items()
+        if metrics["with_skill_avg"] is not None
+    ]
+    if not chart_rows:
+        st.warning("📢 No matching skill salary data found for your role and selected skills.")
+        return
+
+    chart_df = pd.DataFrame(chart_rows)
+    fig, ax = plt.subplots(figsize=(10, 6))
+    sns.barplot(x='Skill', y='Average Salary ($)', data=chart_df, ax=ax)
+    ax.set_title(f"Average Annual Salary by Skill for {user_data['current_role']}")
+    ax.set_ylabel("Average Annual Salary ($)")
+    st.pyplot(fig)
 
 
 
@@ -377,6 +406,7 @@ else:
                 body_content = response['body'].read().decode('utf-8')  # Properly decode the byte stream to string
 
                 # Parse the response into JSON
+                reply = {}
                 try:
                   reply = json.loads(body_content)  # Assuming the response is in JSON format
                   generation = reply.get('generation', 'No response generated')
@@ -384,7 +414,7 @@ else:
                   st.error("Failed to decode the response body.")
 
                 # Display the result from the model
-                if 'generation' in reply:
+                if isinstance(reply, dict) and 'generation' in reply:
                   with st.chat_message("assistant"):
                     st.write(reply['generation'])
 
