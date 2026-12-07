@@ -15,10 +15,78 @@ class CareerDataProcessor:
     """
 
     _INVALID_PLACEHOLDERS = frozenset({"-1", "-1.0", "Unknown", "-", ""})
-    _ANNUAL_SALARY_RE = re.compile(r"\$(\d+(?:\.\d+)?)\s*[kK]\b")
-    _DOLLAR_AMOUNT_RE = re.compile(r"\$(\d+(?:\.\d+)?)")
+    _INVALID_SKILL_TOKENS = frozenset({"n/a", "na", "none", "null"})
+    _SALARY_RANGE_RE = re.compile(
+        r"(?<!-)\$\s*(\d[\d,]*(?:\.\d+)?)\s*([kKmM])?"
+        r"(?:\s*(?:-|to|–|—)\s*\$?\s*(\d[\d,]*(?:\.\d+)?)\s*([kKmM])?)?"
+    )
+    _NEGATIVE_DOLLAR_RE = re.compile(r"(?:^|:)\s*-\s*\$")
+    _HOURLY_MARKER_RE = re.compile(r"(?:\bper\s*h(?:ou)?r\b|/\s*h(?:ou)?r\b|\bhourly\b)", re.IGNORECASE)
+    _REMOTE_LOCATION_RE = re.compile(
+        r"^(?:remote(?:\s*[-–(/].*)?|work\s+from\s+home|wfh|telecommute|anywhere)$",
+        re.IGNORECASE,
+    )
     _ANNUAL_MULTIPLIER = 1000.0
+    _MILLION_MULTIPLIER = 1_000_000.0
     _HOURS_PER_YEAR = 2000.0
+
+    _SKILL_PATTERNS: dict[str, re.Pattern[str]] = {
+        "Python": re.compile(r"\bpython\b", re.IGNORECASE),
+        "R": re.compile(
+            r"(?<![A-Za-z0-9_+.#&-])r(?:\s*(?:/|-)?\s*r?studio)?(?![A-Za-z0-9_+.#&-])",
+            re.IGNORECASE,
+        ),
+        "SQL": re.compile(r"\bsql\b", re.IGNORECASE),
+        "Machine Learning": re.compile(r"\bmachine\s+learning\b", re.IGNORECASE),
+        "AWS": re.compile(r"\b(?:aws|amazon\s+web\s+services)\b", re.IGNORECASE),
+        "Spark": re.compile(r"\b(?:apache\s+)?(?:py)?spark\b", re.IGNORECASE),
+        "Excel": re.compile(r"\bexcel\b", re.IGNORECASE),
+        "Tableau": re.compile(r"\btableau\b", re.IGNORECASE),
+        "TensorFlow": re.compile(r"\btensorflow\b", re.IGNORECASE),
+        "PyTorch": re.compile(r"\bpytorch\b", re.IGNORECASE),
+        "Scikit-learn": re.compile(r"\b(?:scikit-?learn|sklearn)\b", re.IGNORECASE),
+        "Pandas": re.compile(r"\bpandas\b", re.IGNORECASE),
+        "NumPy": re.compile(r"\bnumpy\b", re.IGNORECASE),
+        "Java": re.compile(r"\bjava\b(?!\s*script)", re.IGNORECASE),
+        "JavaScript": re.compile(r"\bjavascript\b", re.IGNORECASE),
+        "C++": re.compile(r"(?<![A-Za-z0-9_])c\+\+(?![A-Za-z0-9_])", re.IGNORECASE),
+        "C#": re.compile(r"(?<![A-Za-z0-9_])c#(?![A-Za-z0-9_])", re.IGNORECASE),
+        "C": re.compile(r"(?<![A-Za-z0-9_+.#&-])c(?![A-Za-z0-9_+.#&-])", re.IGNORECASE),
+        "Docker": re.compile(r"\bdocker\b", re.IGNORECASE),
+        "Kubernetes": re.compile(r"\bkubernetes\b", re.IGNORECASE),
+        "React": re.compile(r"\breact(?:\.?js)?\b", re.IGNORECASE),
+        "Node.js": re.compile(r"\bnode\.?js\b", re.IGNORECASE),
+        "Git": re.compile(r"\bgit\b", re.IGNORECASE),
+    }
+
+    _BINARY_SKILL_COLUMNS: dict[str, str] = {
+        "python_yn": "Python",
+        "R_yn": "R",
+        "spark": "Spark",
+        "aws": "AWS",
+        "excel": "Excel",
+    }
+
+    _SKILL_ALIASES: dict[str, str] = {
+        "js": "javascript",
+        "ml": "machine learning",
+        "k8s": "kubernetes",
+        "amazon web services": "aws",
+        "pyspark": "spark",
+        "apache spark": "spark",
+        "sklearn": "scikit-learn",
+        "scikit learn": "scikit-learn",
+        "nodejs": "node.js",
+        "reactjs": "react",
+        "react.js": "react",
+        "r studio": "r",
+        "rstudio": "r",
+        "r-studio": "r",
+    }
+
+    _CANONICAL_SKILL_NAMES: dict[str, str] = {
+        **{name.lower(): name for name in _SKILL_PATTERNS},
+    }
 
     def __init__(self, data_path: str = "eda_data.csv"):
         self.data_path = data_path
@@ -70,29 +138,113 @@ class CareerDataProcessor:
         return {str(k): int(v) for k, v in counts.items()}
 
     @classmethod
+    def _scale_salary_component(cls, value: float, suffix: str | None, is_hourly: bool) -> float | None:
+        """Converts a numeric salary token into annualized dollars."""
+        if value <= 0:
+            return None
+        if suffix:
+            unit = suffix.lower()
+            if unit == "k":
+                return value * cls._ANNUAL_MULTIPLIER
+            if unit == "m":
+                return value * cls._MILLION_MULTIPLIER
+        if is_hourly:
+            return value * cls._HOURS_PER_YEAR
+        if value >= cls._ANNUAL_MULTIPLIER:
+            return value
+        return None
+
+    @classmethod
     def _parse_salary_bounds(cls, estimate: Any) -> tuple[float, float] | None:
-        """Parses annual ($K) or hourly ($/hr) salary range strings into annual dollar bounds."""
+        """Parses annual ($K, $M, full $) or hourly ($/hr) salary range strings into annual dollar bounds."""
         if pd.isna(estimate):
             return None
 
         text = str(estimate).strip()
-        if not text or text in cls._INVALID_PLACEHOLDERS:
+        if not text or text in cls._INVALID_PLACEHOLDERS or cls._NEGATIVE_DOLLAR_RE.search(text):
             return None
 
-        matches = cls._ANNUAL_SALARY_RE.findall(text)
-        multiplier = cls._ANNUAL_MULTIPLIER
-        if not matches and "per hour" in text.lower():
-            matches = cls._DOLLAR_AMOUNT_RE.findall(text)
-            multiplier = cls._HOURS_PER_YEAR
-
-        if not matches:
+        match = cls._SALARY_RANGE_RE.search(text)
+        if not match:
             return None
 
-        first = float(matches[0]) * multiplier
-        if len(matches) >= 2:
-            second = float(matches[1]) * multiplier
-            return (min(first, second), max(first, second))
-        return (first, first)
+        raw_low, suf_low, raw_high, suf_high = match.groups()
+        val_low = float(raw_low.replace(",", ""))
+        is_hourly = bool(cls._HOURLY_MARKER_RE.search(text))
+
+        if raw_high is None:
+            scaled = cls._scale_salary_component(val_low, suf_low, is_hourly)
+            return (scaled, scaled) if scaled is not None else None
+
+        val_high = float(raw_high.replace(",", ""))
+        if suf_low is None and suf_high is not None and val_low < cls._ANNUAL_MULTIPLIER:
+            suf_low = suf_high
+        elif suf_high is None and suf_low is not None and val_high < cls._ANNUAL_MULTIPLIER:
+            suf_high = suf_low
+
+        scaled_low = cls._scale_salary_component(val_low, suf_low, is_hourly)
+        scaled_high = cls._scale_salary_component(val_high, suf_high, is_hourly)
+        if scaled_low is None or scaled_high is None:
+            return None
+        return (min(scaled_low, scaled_high), max(scaled_low, scaled_high))
+
+    @classmethod
+    def _normalize_skill_key(cls, skill: str) -> str:
+        """Canonicalizes a skill string to its lowercase matching key."""
+        key = " ".join(skill.strip().lower().split())
+        return cls._SKILL_ALIASES.get(key, key)
+
+    @classmethod
+    def _extract_skill_masks(cls, role_data: pd.DataFrame) -> dict[str, pd.Series]:
+        """Builds per-row boolean masks for skills from Skills, binary flags, and Job Description."""
+        if role_data.empty:
+            return {}
+
+        if "Skills" in role_data.columns:
+            display_names: dict[str, str] = {}
+            per_skill_rows: dict[str, list[Any]] = {}
+            for idx, raw_skills in role_data["Skills"].items():
+                if pd.isna(raw_skills):
+                    continue
+                seen_in_row: set[str] = set()
+                for token in str(raw_skills).split(","):
+                    cleaned = token.strip()
+                    if (
+                        not cleaned
+                        or cleaned in cls._INVALID_PLACEHOLDERS
+                        or cleaned.lower() in cls._INVALID_SKILL_TOKENS
+                    ):
+                        continue
+                    key = cls._normalize_skill_key(cleaned)
+                    if not key or key in seen_in_row:
+                        continue
+                    seen_in_row.add(key)
+                    if key not in display_names:
+                        display_names[key] = cls._CANONICAL_SKILL_NAMES.get(key, cleaned)
+                    per_skill_rows.setdefault(key, []).append(idx)
+
+            masks: dict[str, pd.Series] = {}
+            for key, row_indices in per_skill_rows.items():
+                mask = pd.Series(False, index=role_data.index, dtype=bool)
+                mask.loc[row_indices] = True
+                masks[display_names[key]] = mask
+            return masks
+
+        skill_masks: dict[str, pd.Series] = {}
+        for col, skill_name in cls._BINARY_SKILL_COLUMNS.items():
+            if col in role_data.columns:
+                skill_masks[skill_name] = pd.to_numeric(role_data[col], errors="coerce").eq(1)
+
+        if "Job Description" in role_data.columns:
+            descriptions = role_data["Job Description"].fillna("").astype(str)
+            for skill_name, pattern in cls._SKILL_PATTERNS.items():
+                desc_mask = descriptions.str.contains(pattern, na=False)
+                if skill_name in skill_masks:
+                    skill_masks[skill_name] = skill_masks[skill_name] | desc_mask
+                else:
+                    skill_masks[skill_name] = desc_mask
+
+        return {name: mask for name, mask in skill_masks.items() if bool(mask.any())}
 
     def get_top_skills_for_role(self, role_title: str, top_n: int = 5) -> list[str]:
         """
@@ -112,50 +264,79 @@ class CareerDataProcessor:
         if role_data.empty:
             return []
 
-        if "Skills" in role_data.columns:
-            all_skills = role_data["Skills"].dropna().astype(str).str.split(",").explode().str.strip()
-            all_skills = all_skills[all_skills != ""]
-            return all_skills.value_counts().head(top_n).index.tolist()
-
-        # Support binary skill indicator columns in eda_data.csv
-        skill_indicators = {
-            "python_yn": "Python",
-            "R_yn": "R",
-            "spark": "Spark",
-            "aws": "AWS",
-            "excel": "Excel",
-        }
-        skill_counts: dict[str, int] = {}
-        for col, skill_name in skill_indicators.items():
-            if col in role_data.columns:
-                count = int(pd.to_numeric(role_data[col], errors="coerce").eq(1).sum())
-                if count > 0:
-                    skill_counts[skill_name] = count
-
+        skill_masks = self._extract_skill_masks(role_data)
+        skill_counts = {skill: int(mask.sum()) for skill, mask in skill_masks.items()}
         sorted_skills = sorted(skill_counts.items(), key=lambda x: x[1], reverse=True)
         return [skill for skill, _ in sorted_skills[:top_n]]
+
+    @classmethod
+    def _is_hourly_series(cls, role_data: pd.DataFrame) -> pd.Series:
+        """Determines per-row hourly compensation flag from hourly column or Salary Estimate text."""
+        is_hourly = pd.Series(False, index=role_data.index, dtype=bool)
+        if "hourly" in role_data.columns:
+            is_hourly |= pd.to_numeric(role_data["hourly"], errors="coerce").eq(1)
+        if "Salary Estimate" in role_data.columns:
+            is_hourly |= (
+                role_data["Salary Estimate"]
+                .fillna("")
+                .astype(str)
+                .str.contains(cls._HOURLY_MARKER_RE, na=False)
+            )
+        return is_hourly
+
+    @classmethod
+    def _extract_salary_bounds_list(cls, role_data: pd.DataFrame) -> list[tuple[float, float]]:
+        """Extracts annualized (low, high) salary bounds using Salary Estimate with numeric column fallbacks."""
+        if role_data.empty:
+            return []
+
+        is_hourly = cls._is_hourly_series(role_data)
+        has_estimate = "Salary Estimate" in role_data.columns
+        has_minmax = "min_salary" in role_data.columns and "max_salary" in role_data.columns
+        has_avg = "avg_salary" in role_data.columns
+
+        min_nums = pd.to_numeric(role_data["min_salary"], errors="coerce") if has_minmax else None
+        max_nums = pd.to_numeric(role_data["max_salary"], errors="coerce") if has_minmax else None
+        avg_nums = pd.to_numeric(role_data["avg_salary"], errors="coerce") if has_avg else None
+
+        bounds_list: list[tuple[float, float]] = []
+        for idx in role_data.index:
+            if has_estimate:
+                parsed = cls._parse_salary_bounds(role_data.at[idx, "Salary Estimate"])
+                if parsed is not None:
+                    bounds_list.append(parsed)
+                    continue
+
+            mult = cls._HOURS_PER_YEAR if bool(is_hourly.at[idx]) else cls._ANNUAL_MULTIPLIER
+            if min_nums is not None and max_nums is not None:
+                lo_val = min_nums.at[idx]
+                hi_val = max_nums.at[idx]
+                if pd.notna(lo_val) and pd.notna(hi_val) and lo_val > 0 and hi_val > 0:
+                    bounds_list.append((min(float(lo_val), float(hi_val)) * mult, max(float(lo_val), float(hi_val)) * mult))
+                    continue
+            if avg_nums is not None:
+                avg_val = avg_nums.at[idx]
+                if pd.notna(avg_val) and avg_val > 0:
+                    annual = float(avg_val) * mult
+                    bounds_list.append((annual, annual))
+
+        return bounds_list
 
     def get_salary_range(self, role_title: str) -> dict[str, float | None]:
         """
         Calculates minimum, maximum, and average midpoint salaries for a given role based on range estimates.
         """
         role_data = self._filter_by_role(role_title)
-        if role_data.empty or "Salary Estimate" not in role_data.columns:
+        if role_data.empty:
             return {"min": None, "max": None, "midpoint": None}
 
-        lowers: list[float] = []
-        uppers: list[float] = []
-        for estimate in role_data["Salary Estimate"]:
-            bounds = self._parse_salary_bounds(estimate)
-            if bounds is not None:
-                low, high = bounds
-                lowers.append(low)
-                uppers.append(high)
-
-        if not lowers:
+        bounds_list = self._extract_salary_bounds_list(role_data)
+        if not bounds_list:
             return {"min": None, "max": None, "midpoint": None}
 
-        avg_mid = sum((low + high) / 2.0 for low, high in zip(lowers, uppers)) / len(lowers)
+        lowers = [low for low, _ in bounds_list]
+        uppers = [high for _, high in bounds_list]
+        avg_mid = sum((low + high) / 2.0 for low, high in bounds_list) / len(bounds_list)
         return {
             "min": min(lowers),
             "max": max(uppers),
@@ -183,12 +364,16 @@ class CareerDataProcessor:
                 "missing_skills": [],
             }
 
-        normalized_user = {s.lower().strip() for s in user_skills if isinstance(s, str) and s.strip()}
+        normalized_user = {
+            self._normalize_skill_key(s)
+            for s in user_skills
+            if isinstance(s, str) and s.strip()
+        }
         matched = []
         missing = []
 
         for skill in required_skills:
-            if skill.lower().strip() in normalized_user:
+            if self._normalize_skill_key(skill) in normalized_user:
                 matched.append(skill)
             else:
                 missing.append(skill)
@@ -202,15 +387,36 @@ class CareerDataProcessor:
             "missing_skills": missing,
         }
 
+    @classmethod
+    def _normalize_location(cls, value: Any) -> str | None:
+        """Normalizes location strings, consolidating remote work variants and filtering placeholders."""
+        if pd.isna(value):
+            return None
+        text = " ".join(str(value).strip().split())
+        if not text or text in cls._INVALID_PLACEHOLDERS:
+            return None
+        if cls._REMOTE_LOCATION_RE.match(text):
+            return "Remote"
+        return re.sub(r"\s*,\s*", ", ", text)
+
+    @classmethod
+    def _clean_location_series(cls, series: pd.Series) -> pd.Series:
+        """Applies location normalization and drops missing/placeholder rows."""
+        normalized = series.apply(cls._normalize_location)
+        return normalized.dropna()
+
     def get_top_hiring_locations(self, role_title: str, top_n: int = 5) -> dict[str, int]:
         """
         Calculates the geographical distribution of hiring opportunities for a target role.
         """
+        if top_n <= 0:
+            return {}
         role_data = self._filter_by_role(role_title)
         if role_data.empty or "Location" not in role_data.columns:
             return {}
 
-        return self._clean_categorical_counts(role_data["Location"], top_n)
+        counts = self._clean_location_series(role_data["Location"]).value_counts().head(top_n)
+        return {str(k): int(v) for k, v in counts.items()}
 
     def get_career_trajectory_roadmap(self, current_skills: list[str], target_role: str) -> dict[str, Any]:
         """
@@ -256,17 +462,7 @@ class CareerDataProcessor:
             numeric_salaries = pd.to_numeric(role_data["avg_salary"], errors="coerce")
             numeric_salaries = numeric_salaries.where(numeric_salaries > 0)
 
-            is_hourly = pd.Series(False, index=role_data.index, dtype=bool)
-            if "hourly" in role_data.columns:
-                is_hourly |= pd.to_numeric(role_data["hourly"], errors="coerce").eq(1)
-            if "Salary Estimate" in role_data.columns:
-                is_hourly |= (
-                    role_data["Salary Estimate"]
-                    .fillna("")
-                    .astype(str)
-                    .str.contains("per hour", case=False, regex=False)
-                )
-
+            is_hourly = cls._is_hourly_series(role_data)
             multipliers = pd.Series(cls._ANNUAL_MULTIPLIER, index=role_data.index, dtype="float64")
             multipliers = multipliers.where(~is_hourly, cls._HOURS_PER_YEAR)
             annual_salaries = numeric_salaries * multipliers
@@ -317,6 +513,141 @@ class CareerDataProcessor:
             "total_openings": len(role_data),
             "seniority_distribution": dist,
             "avg_salary_by_seniority": salary_by_sen,
+        }
+
+    def get_location_salary_breakdown(self, role_title: str, top_n: int = 5) -> dict[str, dict[str, Any]]:
+        """
+        Computes job count and annualized salary metrics (avg_salary, min, max) across top hiring locations.
+        """
+        if top_n <= 0:
+            return {}
+        role_data = self._filter_by_role(role_title)
+        if role_data.empty or "Location" not in role_data.columns:
+            return {}
+
+        cleaned_locs = self._clean_location_series(role_data["Location"])
+        if cleaned_locs.empty:
+            return {}
+
+        annual_salaries = self._extract_annual_salaries(role_data)
+        top_locations = cleaned_locs.value_counts().head(top_n)
+
+        breakdown: dict[str, dict[str, Any]] = {}
+        for loc, count in top_locations.items():
+            loc_indices = cleaned_locs[cleaned_locs == loc].index
+            loc_salaries = annual_salaries.loc[loc_indices].dropna()
+            breakdown[str(loc)] = {
+                "count": int(count),
+                "avg_salary": round(float(loc_salaries.mean()), 2) if not loc_salaries.empty else None,
+                "min": round(float(loc_salaries.min()), 2) if not loc_salaries.empty else None,
+                "max": round(float(loc_salaries.max()), 2) if not loc_salaries.empty else None,
+            }
+        return breakdown
+
+    def get_skill_salary_impact(
+        self, role_title: str, skills: list[str] | None = None
+    ) -> dict[str, dict[str, Any]]:
+        """
+        Measures annualized compensation differences for postings requiring each skill vs those without it.
+        """
+        role_data = self._filter_by_role(role_title)
+        if role_data.empty:
+            return {}
+
+        annual_salaries = self._extract_annual_salaries(role_data)
+        skill_masks = self._extract_skill_masks(role_data)
+        if not skill_masks:
+            return {}
+
+        masks_by_key = {self._normalize_skill_key(name): (name, mask) for name, mask in skill_masks.items()}
+        if skills is None:
+            selected = list(masks_by_key.values())
+        else:
+            selected = []
+            seen_keys: set[str] = set()
+            for req in skills:
+                if not isinstance(req, str) or not req.strip():
+                    continue
+                key = self._normalize_skill_key(req)
+                if key in masks_by_key and key not in seen_keys:
+                    seen_keys.add(key)
+                    selected.append(masks_by_key[key])
+
+        impact: dict[str, dict[str, Any]] = {}
+        for skill_name, mask in selected:
+            with_sal = annual_salaries[mask].dropna()
+            without_sal = annual_salaries[~mask].dropna()
+            with_avg = round(float(with_sal.mean()), 2) if not with_sal.empty else None
+            without_avg = round(float(without_sal.mean()), 2) if not without_sal.empty else None
+            premium_pct: float | None = None
+            if with_avg is not None and without_avg is not None and without_avg > 0:
+                premium_pct = round(((with_avg - without_avg) / without_avg) * 100.0, 2)
+
+            impact[skill_name] = {
+                "job_count": int(mask.sum()),
+                "with_skill_avg": with_avg,
+                "without_skill_avg": without_avg,
+                "premium_pct": premium_pct,
+            }
+        return impact
+
+    def get_company_profile_summary(self, role_title: str) -> dict[str, Any]:
+        """
+        Summarizes company ratings, company size distribution, and salary source breakdown for a role.
+        """
+        role_data = self._filter_by_role(role_title)
+        if role_data.empty:
+            return {
+                "total_openings": 0,
+                "avg_rating": None,
+                "rated_openings": 0,
+                "company_size_distribution": {},
+                "employer_provided_salaries": 0,
+                "glassdoor_estimated_salaries": 0,
+            }
+
+        avg_rating: float | None = None
+        rated_openings = 0
+        if "Rating" in role_data.columns:
+            ratings = pd.to_numeric(role_data["Rating"], errors="coerce")
+            valid_ratings = ratings[(ratings > 0) & (ratings <= 5.0)]
+            rated_openings = int(len(valid_ratings))
+            if rated_openings > 0:
+                avg_rating = round(float(valid_ratings.mean()), 2)
+
+        size_dist: dict[str, int] = {}
+        if "Size" in role_data.columns:
+            size_counts = self._clean_categorical_series(role_data["Size"]).value_counts()
+            size_dist = {str(k): int(v) for k, v in size_counts.items()}
+
+        employer_count = 0
+        glassdoor_count = 0
+        has_emp_col = "employer_provided" in role_data.columns
+        emp_series = (
+            pd.to_numeric(role_data["employer_provided"], errors="coerce").eq(1)
+            if has_emp_col
+            else pd.Series(False, index=role_data.index, dtype=bool)
+        )
+        est_series = (
+            role_data["Salary Estimate"].fillna("").astype(str)
+            if "Salary Estimate" in role_data.columns
+            else pd.Series("", index=role_data.index, dtype=str)
+        )
+        for idx in role_data.index:
+            est_lower = est_series.at[idx].lower()
+            is_employer = bool(emp_series.at[idx]) or "employer" in est_lower
+            if is_employer:
+                employer_count += 1
+            elif "glassdoor" in est_lower:
+                glassdoor_count += 1
+
+        return {
+            "total_openings": len(role_data),
+            "avg_rating": avg_rating,
+            "rated_openings": rated_openings,
+            "company_size_distribution": size_dist,
+            "employer_provided_salaries": employer_count,
+            "glassdoor_estimated_salaries": glassdoor_count,
         }
 
 

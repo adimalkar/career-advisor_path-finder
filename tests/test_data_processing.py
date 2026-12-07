@@ -200,6 +200,176 @@ class TestCareerDataProcessor(unittest.TestCase):
             },
         )
 
+    def test_extended_salary_formats_and_numeric_column_fallbacks(self):
+        proc = self._processor_from_rows([
+            {"Job Title": "Missing Second Dollar", "Salary Estimate": "$100K-140K"},
+            {"Job Title": "Shared K Suffix", "Salary Estimate": "$100-140K"},
+            {"Job Title": "Comma Annual", "Salary Estimate": "$100,000 - $140,000"},
+            {"Job Title": "Plain Annual", "Salary Estimate": "$95000-$115000"},
+            {"Job Title": "Single Comma", "Salary Estimate": "$120,000"},
+            {"Job Title": "Million Range", "Salary Estimate": "$1.2M - $1.5M"},
+            {"Job Title": "Slash Hr", "Salary Estimate": "$25-$35/hr"},
+            {"Job Title": "Hourly Keyword", "Salary Estimate": "$30 hourly"},
+            {"Job Title": "Negative Dollar", "Salary Estimate": "$-50K"},
+            {"Job Title": "Prefix Negative", "Salary Estimate": "- $50K"},
+            {"Job Title": "Zero Salary", "Salary Estimate": "$0K"},
+            {"Job Title": "Ambiguous Small", "Salary Estimate": "$500"},
+        ])
+        self.assertEqual(proc.get_salary_range("Missing Second Dollar"), {"min": 100000.0, "max": 140000.0, "midpoint": 120000.0})
+        self.assertEqual(proc.get_salary_range("Shared K Suffix"), {"min": 100000.0, "max": 140000.0, "midpoint": 120000.0})
+        self.assertEqual(proc.get_salary_range("Comma Annual"), {"min": 100000.0, "max": 140000.0, "midpoint": 120000.0})
+        self.assertEqual(proc.get_salary_range("Plain Annual"), {"min": 95000.0, "max": 115000.0, "midpoint": 105000.0})
+        self.assertEqual(proc.get_salary_range("Single Comma"), {"min": 120000.0, "max": 120000.0, "midpoint": 120000.0})
+        self.assertEqual(proc.get_salary_range("Million Range"), {"min": 1200000.0, "max": 1500000.0, "midpoint": 1350000.0})
+        self.assertEqual(proc.get_salary_range("Slash Hr"), {"min": 50000.0, "max": 70000.0, "midpoint": 60000.0})
+        self.assertEqual(proc.get_salary_range("Hourly Keyword"), {"min": 60000.0, "max": 60000.0, "midpoint": 60000.0})
+        for invalid in ("Negative Dollar", "Prefix Negative", "Zero Salary", "Ambiguous Small"):
+            self.assertEqual(proc.get_salary_range(invalid), {"min": None, "max": None, "midpoint": None})
+
+        # Numeric fallback when Salary Estimate is absent or placeholder
+        fallback_proc = self._processor_from_rows([
+            {"Job Title": "Fallback Annual", "Salary Estimate": "-1", "min_salary": 90, "max_salary": 110, "hourly": 0},
+            {"Job Title": "Fallback Hourly", "Salary Estimate": None, "min_salary": 20, "max_salary": 30, "hourly": 1},
+            {"Job Title": "Fallback Avg Only", "Salary Estimate": "Unknown", "avg_salary": 105.0, "hourly": 0},
+        ])
+        self.assertEqual(fallback_proc.get_salary_range("Fallback Annual"), {"min": 90000.0, "max": 110000.0, "midpoint": 100000.0})
+        self.assertEqual(fallback_proc.get_salary_range("Fallback Hourly"), {"min": 40000.0, "max": 60000.0, "midpoint": 50000.0})
+        self.assertEqual(fallback_proc.get_salary_range("Fallback Avg Only"), {"min": 105000.0, "max": 105000.0, "midpoint": 105000.0})
+
+    def test_boundary_safe_skill_extraction_and_canonical_gap_matching(self):
+        # Ensure JavaScript does not trigger Java, React/Docker/R&D do not trigger R,
+        # and C++/C#/C-Level do not trigger C
+        desc_proc = self._processor_from_rows([
+            {
+                "Job Title": "Frontend Engineer",
+                "Job Description": "Build React apps in JavaScript and Node.js with Docker for C-Level R&D teams.",
+            },
+            {
+                "Job Title": "Frontend Engineer",
+                "Job Description": "JavaScript, React, Kubernetes (k8s) and C++ backend integration.",
+            },
+            {
+                "Job Title": "Systems Analyst",
+                "Job Description": "Statistical modeling in R/RStudio, SQL, and C/C++ for Python pipelines.",
+            },
+        ])
+        fe_skills = desc_proc.get_top_skills_for_role("Frontend Engineer", top_n=10)
+        self.assertIn("JavaScript", fe_skills)
+        self.assertIn("React", fe_skills)
+        self.assertNotIn("Java", fe_skills)
+        self.assertNotIn("R", fe_skills)
+        self.assertNotIn("C", fe_skills)
+
+        sys_skills = desc_proc.get_top_skills_for_role("Systems Analyst", top_n=10)
+        self.assertEqual(set(sys_skills), {"R", "SQL", "C", "C++", "Python"})
+
+        # Gap analysis: aliases match cleanly while substring false positives (Java vs JavaScript) do not
+        gap = desc_proc.get_skill_gap_analysis(["Java", "reactjs", "k8s"], "Frontend Engineer", top_n=10)
+        self.assertIn("React", gap["matched_skills"])
+        self.assertIn("Kubernetes", gap["matched_skills"])
+        self.assertNotIn("JavaScript", gap["matched_skills"])
+        self.assertIn("JavaScript", gap["missing_skills"])
+
+        # Skills column: deduplicates per row, collapses case variants, filters placeholders
+        col_proc = self._processor_from_rows([
+            {"Job Title": "Data Engineer", "Skills": "python, Python, Unknown, -1, N/A, SQL"},
+            {"Job Title": "Data Engineer", "Skills": "Python, AWS"},
+        ])
+        self.assertEqual(col_proc.get_top_skills_for_role("Data Engineer", top_n=5), ["Python", "SQL", "AWS"])
+
+        # On real eda_data.csv, Job Description extraction surfaces R and SQL for Data Scientist
+        ds_skills = self.processor.get_top_skills_for_role("Data Scientist", top_n=5)
+        self.assertIn("Python", ds_skills)
+        self.assertIn("SQL", ds_skills)
+        self.assertIn("R", ds_skills)
+
+    def test_location_normalization_and_salary_breakdown(self):
+        proc = self._processor_from_rows([
+            {"Job Title": "Platform Engineer", "Location": "Remote - US", "Salary Estimate": "$120K-$140K"},
+            {"Job Title": "Platform Engineer", "Location": "Work from Home", "Salary Estimate": "$140K-$160K"},
+            {"Job Title": "Platform Engineer", "Location": "Austin,  TX", "Salary Estimate": "$100K-$120K"},
+            {"Job Title": "Platform Engineer", "Location": "Unknown", "Salary Estimate": "$90K-$100K"},
+            {"Job Title": "Platform Engineer", "Location": "-1", "Salary Estimate": "$90K-$100K"},
+        ])
+        self.assertEqual(proc.get_top_hiring_locations("Platform Engineer", top_n=5), {"Remote": 2, "Austin, TX": 1})
+        self.assertEqual(proc.get_top_hiring_locations("Platform Engineer", top_n=0), {})
+
+        loc_sal = proc.get_location_salary_breakdown("Platform Engineer", top_n=5)
+        self.assertEqual(
+            loc_sal,
+            {
+                "Remote": {"count": 2, "avg_salary": 140000.0, "min": 130000.0, "max": 150000.0},
+                "Austin, TX": {"count": 1, "avg_salary": 110000.0, "min": 110000.0, "max": 110000.0},
+            },
+        )
+        self.assertEqual(proc.get_location_salary_breakdown("Platform Engineer", top_n=0), {})
+        self.assertEqual(proc.get_location_salary_breakdown("NonexistentRole"), {})
+
+    def test_skill_salary_impact_and_company_profile_summary(self):
+        proc = self._processor_from_rows([
+            {
+                "Job Title": "ML Engineer",
+                "Job Description": "Python, Machine Learning, AWS",
+                "Salary Estimate": "$140K-$160K(Employer est.)",
+                "Rating": 4.5,
+                "Size": "501 to 1000 employees",
+                "employer_provided": 1,
+            },
+            {
+                "Job Title": "ML Engineer",
+                "Job Description": "Python, SQL",
+                "Salary Estimate": "$90K-$110K (Glassdoor est.)",
+                "Rating": 3.5,
+                "Size": "501 to 1000 employees",
+                "employer_provided": 0,
+            },
+            {
+                "Job Title": "ML Engineer",
+                "Job Description": "JavaScript, React",
+                "Salary Estimate": "$90K-$110K (Glassdoor est.)",
+                "Rating": -1.0,
+                "Size": "Unknown",
+                "employer_provided": 0,
+            },
+        ])
+
+        impact = proc.get_skill_salary_impact("ML Engineer", skills=["aws", "ml", "Python", "Python", "Java"])
+        self.assertEqual(list(impact.keys()), ["AWS", "Machine Learning", "Python"])
+        self.assertEqual(
+            impact["AWS"],
+            {"job_count": 1, "with_skill_avg": 150000.0, "without_skill_avg": 100000.0, "premium_pct": 50.0},
+        )
+        self.assertEqual(
+            impact["Python"],
+            {"job_count": 2, "with_skill_avg": 125000.0, "without_skill_avg": 100000.0, "premium_pct": 25.0},
+        )
+        self.assertEqual(proc.get_skill_salary_impact("NonexistentRole"), {})
+
+        summary = proc.get_company_profile_summary("ML Engineer")
+        self.assertEqual(
+            summary,
+            {
+                "total_openings": 3,
+                "avg_rating": 4.0,
+                "rated_openings": 2,
+                "company_size_distribution": {"501 to 1000 employees": 2},
+                "employer_provided_salaries": 1,
+                "glassdoor_estimated_salaries": 2,
+            },
+        )
+
+        # Verify on real eda_data.csv: invalid Rating (-1.0) and Size (Unknown/-1) are excluded
+        ds_summary = self.processor.get_company_profile_summary("Data Scientist")
+        self.assertEqual(ds_summary["total_openings"], 279)
+        self.assertEqual(ds_summary["rated_openings"], 276)
+        self.assertIsNotNone(ds_summary["avg_rating"])
+        self.assertGreater(ds_summary["avg_rating"], 0.0)
+        self.assertLessEqual(ds_summary["avg_rating"], 5.0)
+        self.assertNotIn("Unknown", ds_summary["company_size_distribution"])
+        self.assertNotIn("-1", ds_summary["company_size_distribution"])
+        self.assertEqual(ds_summary["employer_provided_salaries"], 11)
+        self.assertEqual(ds_summary["glassdoor_estimated_salaries"], 268)
+
 
 if __name__ == "__main__":
     unittest.main()
