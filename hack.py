@@ -2,7 +2,6 @@
 import hashlib
 import json
 import os
-from datetime import datetime
 
 import boto3
 import matplotlib.pyplot as plt
@@ -96,55 +95,67 @@ with st.sidebar:
         
         # Profile edit form
         with st.expander("Edit Profile"):
+            role_options = [
+                'Data Scientist', 'Software Engineer', 'Data Analyst',
+                'ML Engineer', 'Product Manager', 'DevOps Engineer',
+            ]
+            saved_role = st.session_state.user_data.get('current_role')
             role = st.selectbox(
                 "Current Role",
-                options=['Data Scientist', 'Software Engineer', 'Data Analyst', 
-                        'ML Engineer', 'Product Manager', 'DevOps Engineer'],
-                index=0 if 'current_role' not in st.session_state.user_data else None,
-                key='profile_role'
+                options=role_options,
+                index=role_options.index(saved_role) if saved_role in role_options else 0,
+                key='profile_role',
             )
-            
+
             salary = st.number_input(
                 "Current Salary ($)",
                 min_value=30000,
                 max_value=500000,
-                value=90000 if 'current_salary' not in st.session_state.user_data else st.session_state.user_data['current_salary'],
+                value=st.session_state.user_data.get('current_salary', 90000),
                 step=5000,
-                key='profile_salary'
+                key='profile_salary',
             )
-            
+
+            location_options = [
+                'Austin, TX', 'San Francisco, CA', 'New York, NY',
+                'Chicago, IL', 'Seattle, WA', 'Remote',
+            ]
+            saved_location = st.session_state.user_data.get('location')
             location = st.selectbox(
                 "Location",
-                options=['Austin, TX', 'San Francisco, CA', 'New York, NY', 
-                        'Chicago, IL', 'Seattle, WA', 'Remote'],
-                index=0 if 'location' not in st.session_state.user_data else None,
-                key='profile_location'
+                options=location_options,
+                index=location_options.index(saved_location) if saved_location in location_options else 0,
+                key='profile_location',
             )
-            
+
             experience = st.slider(
                 "Years of Experience",
                 min_value=0,
                 max_value=30,
-                value=3 if 'years_experience' not in st.session_state.user_data else st.session_state.user_data['years_experience'],
-                key='profile_experience'
+                value=st.session_state.user_data.get('years_experience', 3),
+                key='profile_experience',
             )
-            
+
             skills = st.multiselect(
                 "Your Skills",
-                options=['Python', 'R', 'SQL', 'Machine Learning', 'AWS', 
-                        'TensorFlow', 'PySpark', 'Tableau', 'Java', 'JavaScript',
-                        'Docker', 'Kubernetes', 'React', 'Node.js'],
-                default=['Python', 'Machine Learning', 'SQL'] if 'skills' not in st.session_state.user_data else st.session_state.user_data['skills'],
-                key='profile_skills'
+                options=[
+                    'Python', 'R', 'SQL', 'Machine Learning', 'AWS',
+                    'TensorFlow', 'PySpark', 'Tableau', 'Java', 'JavaScript',
+                    'Docker', 'Kubernetes', 'React', 'Node.js',
+                ],
+                default=st.session_state.user_data.get('skills', ['Python', 'Machine Learning', 'SQL']),
+                key='profile_skills',
             )
-            
+
+            edu_options = ["Bachelor's", "Master's", "PhD", "Bootcamp", "Other"]
+            saved_edu = st.session_state.user_data.get('education')
             education = st.selectbox(
                 "Highest Education",
-                options=["Bachelor's", "Master's", "PhD", "Bootcamp", "Other"],
-                index=0 if 'education' not in st.session_state.user_data else None,
-                key='profile_education'
+                options=edu_options,
+                index=edu_options.index(saved_edu) if saved_edu in edu_options else 0,
+                key='profile_education',
             )
-            
+
             if st.button("Save Profile"):
                 save_profile(role, salary, location, skills, experience, education)
                 st.success("Profile saved!")
@@ -155,12 +166,10 @@ def generate_visualization_data(prompt):
         body=json.dumps({"inputText": prompt})
     )
     result = json.loads(response['body'].read())
-    print("Model response:", result)  # Add this line to check the response
     try:
         return json.loads(result['results'][0]['outputText'])
-    except Exception as e:
-        print("Error parsing response:", e)  # Log any errors during parsing
-        return {"error": "Failed to parse visualization data"}
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError) as e:
+        return {"error": f"Failed to parse visualization data: {e}"}
 
 
 # Resume processing
@@ -199,8 +208,9 @@ def skill_assessment_radar(user_data, df):
         'excel': 7 if 'excel' in user_skill_set else 3,
     }
 
-    # Filter dataset for matching job role (case-insensitive substring match)
-    role_df = df[df['Job Title'].fillna('').str.contains(user_data.get('current_role', ''), case=False, regex=False)]
+    # Filter dataset for matching job role (case-insensitive literal substring match)
+    current_role = user_data.get('current_role') or ''
+    role_df = processor._filter_by_role(current_role)
     if role_df.empty:
         st.warning("📢 No matching job postings found for your role to compute industry benchmarks.")
         return
@@ -222,7 +232,7 @@ def skill_assessment_radar(user_data, df):
     angles += angles[:1]
 
     # Plot radar chart
-    fig, ax = plt.subplots(figsize=(6, 6), subplot_kw=dict(polar=True))
+    fig, ax = plt.subplots(figsize=(6, 6), subplot_kw={"polar": True})
     
     ax.plot(angles, user_scores, linewidth=2, linestyle='solid', label="Your Skills", color='b')
     ax.fill(angles, user_scores, alpha=0.25, color='b')
@@ -258,14 +268,15 @@ def salary_projection(user_data):
     st.pyplot(fig)
 
 def location_salary_comparison(user_data, df):
-    if df.empty or 'Location' not in df.columns:
+    location = CareerDataProcessor._normalize_location(user_data.get('location'))
+    if df.empty or 'Location' not in df.columns or not location:
         st.warning("📢 Coming soon when sufficient data is available!")
         return
 
-    location = user_data['location']
     normalized_locs = CareerDataProcessor._clean_location_series(df['Location'])
     matching_idx = normalized_locs[normalized_locs == location].index
     location_data = df.loc[matching_idx].copy()
+    location_data['normalized_location'] = location
     location_data['annual_salary'] = CareerDataProcessor._extract_annual_salaries(location_data)
     location_data = location_data.dropna(subset=['annual_salary'])
     if location_data.empty:
@@ -274,7 +285,8 @@ def location_salary_comparison(user_data, df):
 
     # Box plot for salary comparison based on location
     fig, ax = plt.subplots(figsize=(10, 6))
-    sns.boxplot(x='Location', y='annual_salary', data=location_data, ax=ax)
+    sns.boxplot(x='normalized_location', y='annual_salary', data=location_data, ax=ax)
+    ax.set_xlabel("Location")
     ax.set_title(f"Salary Distribution in {location}")
     ax.set_ylabel("Average Annual Salary ($)")
     st.pyplot(fig)
@@ -367,12 +379,18 @@ else:
             # Get the current user's chat history
             current_chat = st.session_state.chat_history[st.session_state.current_user]
 
+            for message in current_chat:
+                with st.chat_message(message["role"]):
+                    st.write(message["content"])
+
             # Chat interface
             user_input = st.chat_input("Ask about salaries, skills...")
 
             if user_input:
                 # Add user message to chat history
                 current_chat.append({"role": "user", "content": user_input})
+                with st.chat_message("user"):
+                    st.write(user_input)
 
                 # Generate response with context
                 context = f"""
@@ -393,30 +411,27 @@ else:
                 {user_input}<|eot_id|>
                 <|start_header_id|>assistant<|end_header_id|>"""
 
-                response = bedrock.invoke_model(
-                body=json.dumps({
-                    "prompt": prompt,
-                    "max_gen_len": 1024,
-                    "temperature": 0.7
-                }),
-                modelId="meta.llama3-70b-instruct-v1:0"
-                )
-
-                # Read the content of the StreamingBody
-                body_content = response['body'].read().decode('utf-8')  # Properly decode the byte stream to string
-
-                # Parse the response into JSON
-                reply = {}
                 try:
-                  reply = json.loads(body_content)  # Assuming the response is in JSON format
-                  generation = reply.get('generation', 'No response generated')
-                except json.JSONDecodeError:
-                  st.error("Failed to decode the response body.")
+                    response = bedrock.invoke_model(
+                        body=json.dumps({
+                            "prompt": prompt,
+                            "max_gen_len": 1024,
+                            "temperature": 0.7
+                        }),
+                        modelId="meta.llama3-70b-instruct-v1:0"
+                    )
+                    body_content = response['body'].read().decode('utf-8')
+                    reply = json.loads(body_content)
+                except (json.JSONDecodeError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+                    st.error(f"Failed to retrieve assistant response: {exc}")
+                    reply = {}
 
-                # Display the result from the model
+                # Display and persist the result from the model
                 if isinstance(reply, dict) and 'generation' in reply:
-                  with st.chat_message("assistant"):
-                    st.write(reply['generation'])
+                    generation = reply['generation']
+                    current_chat.append({"role": "assistant", "content": generation})
+                    with st.chat_message("assistant"):
+                        st.write(generation)
 
         
         with tab2:

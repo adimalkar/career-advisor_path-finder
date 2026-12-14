@@ -370,6 +370,159 @@ class TestCareerDataProcessor(unittest.TestCase):
         self.assertEqual(ds_summary["employer_provided_salaries"], 11)
         self.assertEqual(ds_summary["glassdoor_estimated_salaries"], 268)
 
+    def test_per_unit_salary_ranges_and_negative_range_rejection(self):
+        proc = self._processor_from_rows([
+            {"Job Title": "Hourly Slash Range", "Salary Estimate": "$15/hr - $20/hr"},
+            {"Job Title": "Hourly Words Range", "Salary Estimate": "$25 per hour - $35 per hour"},
+            {"Job Title": "Annual Slash Range", "Salary Estimate": "$80K/yr - $100K/yr"},
+            {"Job Title": "Negative Second Bound", "Salary Estimate": "$50K - $-30K"},
+            {"Job Title": "Double Hyphen Negative", "Salary Estimate": "$50K - -$30K"},
+        ])
+        self.assertEqual(
+            proc.get_salary_range("Hourly Slash Range"),
+            {"min": 30000.0, "max": 40000.0, "midpoint": 35000.0},
+        )
+        self.assertEqual(
+            proc.get_salary_range("Hourly Words Range"),
+            {"min": 50000.0, "max": 70000.0, "midpoint": 60000.0},
+        )
+        self.assertEqual(
+            proc.get_salary_range("Annual Slash Range"),
+            {"min": 80000.0, "max": 100000.0, "midpoint": 90000.0},
+        )
+        for invalid in ("Negative Second Bound", "Double Hyphen Negative"):
+            self.assertEqual(
+                proc.get_salary_range(invalid),
+                {"min": None, "max": None, "midpoint": None},
+            )
+
+    def test_minmax_salary_fallback_for_annual_salary_analytics(self):
+        proc = self._processor_from_rows([
+            {
+                "Job Title": "Bio Analyst",
+                "Location": "Boston, MA",
+                "seniority": "senior",
+                "Skills": "Python, SQL",
+                "min_salary": 100,
+                "max_salary": 120,
+                "hourly": 0,
+            },
+            {
+                "Job Title": "Bio Analyst",
+                "Location": "Boston, MA",
+                "seniority": "jr",
+                "Skills": "SQL",
+                "min_salary": 20,
+                "max_salary": 30,
+                "hourly": 1,
+            },
+        ])
+        self.assertEqual(
+            proc.get_seniority_breakdown("Bio Analyst")["avg_salary_by_seniority"],
+            {"senior": 110000.0, "jr": 50000.0},
+        )
+        self.assertEqual(
+            proc.get_location_salary_breakdown("Bio Analyst")["Boston, MA"],
+            {"count": 2, "avg_salary": 80000.0, "min": 50000.0, "max": 110000.0},
+        )
+        impact = proc.get_skill_salary_impact("Bio Analyst", skills=["Python"])
+        self.assertEqual(
+            impact["Python"],
+            {"job_count": 1, "with_skill_avg": 110000.0, "without_skill_avg": 50000.0, "premium_pct": 120.0},
+        )
+
+    def test_duplicate_dataframe_indices_do_not_crash_or_miscount(self):
+        dup_df = pd.DataFrame(
+            [
+                {
+                    "Job Title": "Cloud Engineer",
+                    "Job Description": "Python and AWS",
+                    "Skills": "Python",
+                    "Salary Estimate": "$100K-$120K(Employer est.)",
+                    "Location": "Remote - US",
+                    "seniority": "senior",
+                    "Size": "51 to 200 employees",
+                    "Rating": 4.0,
+                    "employer_provided": 1,
+                    "min_salary": 100,
+                    "max_salary": 120,
+                    "avg_salary": 110.0,
+                },
+                {
+                    "Job Title": "Cloud Engineer",
+                    "Job Description": "Docker and k8s",
+                    "Skills": "Docker, k8s",
+                    "Salary Estimate": "$80K-$100K (Glassdoor est.)",
+                    "Location": "Austin, TX",
+                    "seniority": "jr",
+                    "Size": "51 to 200 employees",
+                    "Rating": 4.5,
+                    "employer_provided": 0,
+                    "min_salary": 80,
+                    "max_salary": 100,
+                    "avg_salary": 90.0,
+                },
+            ],
+            index=[0, 0],
+        )
+
+        masks = CareerDataProcessor._extract_skill_masks(dup_df)
+        self.assertEqual(int(masks["Python"].sum()), 1)
+        self.assertEqual(int(masks["Docker"].sum()), 1)
+        self.assertEqual(int(masks["Kubernetes"].sum()), 1)
+
+        bounds = CareerDataProcessor._extract_salary_bounds_list(dup_df)
+        self.assertEqual(bounds, [(100000.0, 120000.0), (80000.0, 100000.0)])
+
+        annual = CareerDataProcessor._extract_annual_salaries(dup_df)
+        self.assertEqual(annual.tolist(), [110000.0, 90000.0])
+
+        proc = self._processor_from_rows([], columns=["Job Title"])
+        proc.df = dup_df
+        self.assertEqual(proc.get_salary_range("Cloud Engineer"), {"min": 80000.0, "max": 120000.0, "midpoint": 100000.0})
+        self.assertEqual(proc.get_company_profile_summary("Cloud Engineer")["employer_provided_salaries"], 1)
+        self.assertEqual(proc.get_company_profile_summary("Cloud Engineer")["glassdoor_estimated_salaries"], 1)
+
+    def test_k8s_alias_detection_and_partial_skills_column_fallback(self):
+        proc = self._processor_from_rows([
+            {
+                "Job Title": "Platform SRE",
+                "Skills": "Python",
+                "Job Description": "Only Python listed in Skills column.",
+            },
+            {
+                "Job Title": "Platform SRE",
+                "Skills": None,
+                "Job Description": "Operate k8s clusters and SQL databases on AWS.",
+            },
+        ])
+        top_skills = proc.get_top_skills_for_role("Platform SRE", top_n=10)
+        self.assertEqual(set(top_skills), {"Python", "Kubernetes", "SQL", "AWS"})
+
+    def test_case_insensitive_placeholder_filtering_preserves_seniority_na(self):
+        proc = self._processor_from_rows([
+            {
+                "Job Title": "Data Ops",
+                "Location": "unknown",
+                "Sector": "N/A",
+                "Size": "null",
+                "seniority": "na",
+                "Salary Estimate": "$90K-$110K",
+            },
+            {
+                "Job Title": "Data Ops",
+                "Location": "Denver, CO",
+                "Sector": "Tech",
+                "Size": "--",
+                "seniority": "None",
+                "Salary Estimate": "$90K-$110K",
+            },
+        ])
+        self.assertEqual(proc.get_top_hiring_locations("Data Ops", top_n=5), {"Denver, CO": 1})
+        self.assertEqual(proc.get_industry_distribution("Data Ops", top_n=5), {"Tech": 1})
+        self.assertEqual(proc.get_company_profile_summary("Data Ops")["company_size_distribution"], {})
+        self.assertEqual(proc.get_seniority_breakdown("Data Ops")["seniority_distribution"], {"na": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,3 +6,5 @@ __pycache__/
 .DS_Store
 .env
 secrets.toml
+.pytest_cache/
+.mypy_cache/
