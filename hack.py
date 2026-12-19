@@ -1,7 +1,9 @@
 
 import hashlib
+import hmac
 import json
 import os
+import secrets
 
 import boto3
 import matplotlib.pyplot as plt
@@ -9,6 +11,7 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 import streamlit as st
+from botocore.exceptions import BotoCoreError, ClientError
 
 from data_processing import CareerDataProcessor
 
@@ -29,22 +32,50 @@ if 'user_data' not in st.session_state:
     st.session_state.user_data = {}
 
 # Authentication functions
-def create_account(username, password):
-    if username in st.session_state.users_db:
+_PBKDF2_ITERATIONS = 100_000
+
+
+def _hash_password(password, salt=None):
+    salt_bytes = salt if salt is not None else secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_bytes, _PBKDF2_ITERATIONS)
+    return f"{salt_bytes.hex()}:{digest.hex()}"
+
+
+def _verify_password(password, stored_hash):
+    if not isinstance(stored_hash, str) or ":" not in stored_hash:
         return False
-    hashed_pw = hashlib.sha256(password.encode()).hexdigest()
-    st.session_state.users_db[username] = {
-        'password_hash': hashed_pw,
+    salt_hex, expected_hex = stored_hash.split(":", 1)
+    try:
+        salt_bytes = bytes.fromhex(salt_hex)
+    except ValueError:
+        return False
+    actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_bytes, _PBKDF2_ITERATIONS).hex()
+    return hmac.compare_digest(actual, expected_hex)
+
+
+def create_account(username, password):
+    if not isinstance(username, str) or not isinstance(password, str):
+        return False
+    normalized_username = username.strip()
+    if not normalized_username or not password:
+        return False
+    if normalized_username in st.session_state.users_db:
+        return False
+    st.session_state.users_db[normalized_username] = {
+        'password_hash': _hash_password(password),
         'profile_complete': False
     }
     return True
 
+
 def login(username, password):
-    if username not in st.session_state.users_db:
+    if not isinstance(username, str) or not isinstance(password, str):
         return False
-    hashed_pw = hashlib.sha256(password.encode()).hexdigest()
-    if st.session_state.users_db[username]['password_hash'] == hashed_pw:
-        st.session_state.current_user = username
+    normalized_username = username.strip()
+    if not normalized_username or normalized_username not in st.session_state.users_db:
+        return False
+    if _verify_password(password, st.session_state.users_db[normalized_username]['password_hash']):
+        st.session_state.current_user = normalized_username
         return True
     return False
 
@@ -199,11 +230,15 @@ def skill_assessment_radar(user_data, df):
     skill_labels = ['Python', 'R', 'Spark', 'AWS', 'Excel']
 
     # User's skill proficiency levels (0-10 scale)
-    user_skill_set = {s.lower() for s in user_data.get('skills', [])}
+    user_skill_set = {
+        CareerDataProcessor._normalize_skill_key(s)
+        for s in user_data.get('skills', [])
+        if isinstance(s, str) and s.strip()
+    }
     user_skills = {
         'python_yn': 8 if 'python' in user_skill_set else 3,
         'R_yn': 6 if 'r' in user_skill_set else 3,
-        'spark': 7 if 'spark' in user_skill_set or 'pyspark' in user_skill_set else 3,
+        'spark': 7 if 'spark' in user_skill_set else 3,
         'aws': 9 if 'aws' in user_skill_set else 2,
         'excel': 7 if 'excel' in user_skill_set else 3,
     }
@@ -242,10 +277,11 @@ def skill_assessment_radar(user_data, df):
 
     ax.set_xticks(angles[:-1])
     ax.set_xticklabels(skill_labels)
-    ax.set_title(f"{user_data['current_role']} Skill Comparison", size=14)
+    ax.set_title(f"{current_role or 'Selected Role'} Skill Comparison", size=14)
     ax.legend(loc="upper right")
 
     st.pyplot(fig)
+    plt.close(fig)
 
 
 
@@ -273,9 +309,8 @@ def location_salary_comparison(user_data, df):
         st.warning("📢 Coming soon when sufficient data is available!")
         return
 
-    normalized_locs = CareerDataProcessor._clean_location_series(df['Location'])
-    matching_idx = normalized_locs[normalized_locs == location].index
-    location_data = df.loc[matching_idx].copy()
+    location_mask = df['Location'].apply(CareerDataProcessor._normalize_location).eq(location)
+    location_data = df[location_mask].copy()
     location_data['normalized_location'] = location
     location_data['annual_salary'] = CareerDataProcessor._extract_annual_salaries(location_data)
     location_data = location_data.dropna(subset=['annual_salary'])
@@ -290,30 +325,44 @@ def location_salary_comparison(user_data, df):
     ax.set_title(f"Salary Distribution in {location}")
     ax.set_ylabel("Average Annual Salary ($)")
     st.pyplot(fig)
+    plt.close(fig)
 
 
 def education_salary_comparison(user_data, df):
-    if df.empty or 'education' not in df.columns or 'avg_salary' not in df.columns:
+    has_salary_col = (
+        'avg_salary' in df.columns
+        or 'Salary Estimate' in df.columns
+        or ('min_salary' in df.columns and 'max_salary' in df.columns)
+    )
+    if df.empty or 'education' not in df.columns or not has_salary_col:
         st.warning("📢 Coming soon when sufficient data is available!")
         return
-    education = user_data['education']
-    education_data = df[df['education'] == education].copy()
+    raw_education = user_data.get('education')
+    education = raw_education.strip() if isinstance(raw_education, str) else ''
+    if not education or education.lower() in CareerDataProcessor._INVALID_PLACEHOLDERS:
+        st.warning("📢 Coming soon when sufficient data is available!")
+        return
+    normalized_edu = CareerDataProcessor._as_str_series(df['education']).str.strip().str.lower()
+    education_data = df[normalized_edu.eq(education.lower())].copy()
     if education_data.empty:
         st.warning(f"📢 No salary records found for education level: {education}.")
         return
 
+    education_data['education_label'] = education
     education_data['annual_salary'] = CareerDataProcessor._extract_annual_salaries(education_data)
-    education_salary = education_data.groupby('education')['annual_salary'].mean().dropna()
+    education_salary = education_data.groupby('education_label')['annual_salary'].mean().dropna()
     if education_salary.empty:
         st.warning("📢 Coming soon when sufficient data is available!")
         return
 
     # Bar chart comparing salaries based on education level
+    current_role = user_data.get('current_role') or 'Selected Role'
     fig, ax = plt.subplots(figsize=(8, 5))
     education_salary.plot(kind='bar', ax=ax)
-    ax.set_title(f"Average Salary by Education Level for {user_data['current_role']}")
+    ax.set_title(f"Average Salary by Education Level for {current_role}")
     ax.set_ylabel("Average Annual Salary ($)")
     st.pyplot(fig)
+    plt.close(fig)
 
 
 def skills_vs_salary(user_data, df):
@@ -322,7 +371,8 @@ def skills_vs_salary(user_data, df):
         st.warning("📢 Coming soon when sufficient data is available!")
         return
 
-    impact = processor.get_skill_salary_impact(user_data.get('current_role', ''), skills=skills)
+    current_role = user_data.get('current_role') or ''
+    impact = processor.get_skill_salary_impact(current_role, skills=skills)
     chart_rows = [
         {"Skill": skill_name, "Average Salary ($)": metrics["with_skill_avg"]}
         for skill_name, metrics in impact.items()
@@ -335,9 +385,10 @@ def skills_vs_salary(user_data, df):
     chart_df = pd.DataFrame(chart_rows)
     fig, ax = plt.subplots(figsize=(10, 6))
     sns.barplot(x='Skill', y='Average Salary ($)', data=chart_df, ax=ax)
-    ax.set_title(f"Average Annual Salary by Skill for {user_data['current_role']}")
+    ax.set_title(f"Average Annual Salary by Skill for {current_role or 'Selected Role'}")
     ax.set_ylabel("Average Annual Salary ($)")
     st.pyplot(fig)
+    plt.close(fig)
 
 
 
@@ -422,7 +473,15 @@ else:
                     )
                     body_content = response['body'].read().decode('utf-8')
                     reply = json.loads(body_content)
-                except (json.JSONDecodeError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+                except (
+                    BotoCoreError,
+                    ClientError,
+                    json.JSONDecodeError,
+                    KeyError,
+                    TypeError,
+                    ValueError,
+                    RuntimeError,
+                ) as exc:
                     st.error(f"Failed to retrieve assistant response: {exc}")
                     reply = {}
 

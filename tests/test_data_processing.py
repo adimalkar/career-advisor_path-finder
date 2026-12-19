@@ -1,6 +1,10 @@
+import importlib.util
+import sys
+import types
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
@@ -522,6 +526,249 @@ class TestCareerDataProcessor(unittest.TestCase):
         self.assertEqual(proc.get_industry_distribution("Data Ops", top_n=5), {"Tech": 1})
         self.assertEqual(proc.get_company_profile_summary("Data Ops")["company_size_distribution"], {})
         self.assertEqual(proc.get_seniority_breakdown("Data Ops")["seniority_distribution"], {"na": 1})
+
+    def test_non_finite_salary_values_are_rejected_and_fall_back(self):
+        self.assertIsNone(CareerDataProcessor._parse_salary_bounds("$" + "9" * 400))
+        self.assertIsNone(CareerDataProcessor._parse_salary_bounds(float("inf")))
+        self.assertIsNone(CareerDataProcessor._parse_salary_bounds(float("-inf")))
+
+        proc = self._processor_from_rows([
+            {
+                "Job Title": "Quant Analyst",
+                "Location": "NYC, NY",
+                "seniority": "senior",
+                "Skills": "Python",
+                "avg_salary": float("inf"),
+                "Salary Estimate": "$100K-$120K",
+                "min_salary": 90,
+                "max_salary": 110,
+            },
+            {
+                "Job Title": "Quant Analyst",
+                "Location": "NYC, NY",
+                "seniority": "jr",
+                "Skills": "SQL",
+                "avg_salary": float("inf"),
+                "Salary Estimate": None,
+                "min_salary": 80,
+                "max_salary": 100,
+            },
+            {
+                "Job Title": "Quant Analyst",
+                "Location": "Austin, TX",
+                "seniority": "mid",
+                "Skills": "SQL",
+                "avg_salary": None,
+                "Salary Estimate": None,
+                "min_salary": float("inf"),
+                "max_salary": 120,
+            },
+        ])
+        self.assertEqual(
+            proc.get_salary_range("Quant Analyst"),
+            {"min": 80000.0, "max": 120000.0, "midpoint": 100000.0},
+        )
+        self.assertEqual(
+            proc.get_seniority_breakdown("Quant Analyst")["avg_salary_by_seniority"],
+            {"senior": 110000.0, "jr": 90000.0},
+        )
+        self.assertEqual(
+            proc.get_location_salary_breakdown("Quant Analyst")["NYC, NY"],
+            {"count": 2, "avg_salary": 100000.0, "min": 90000.0, "max": 110000.0},
+        )
+        impact = proc.get_skill_salary_impact("Quant Analyst", skills=["Python"])
+        self.assertEqual(
+            impact["Python"],
+            {"job_count": 1, "with_skill_avg": 110000.0, "without_skill_avg": 90000.0, "premium_pct": 22.22},
+        )
+
+    def test_non_scalar_inputs_do_not_raise(self):
+        for bad in ([1, 2], (1, 2), {"a": 1}, {1, 2}):
+            self.assertIsNone(CareerDataProcessor._parse_salary_bounds(bad))
+            self.assertIsNone(CareerDataProcessor._normalize_location(bad))
+
+    def test_million_suffix_propagation_and_mixed_unit_salaries(self):
+        self.assertIsNone(CareerDataProcessor._parse_salary_bounds("$800 - $1.2M"))
+        self.assertIsNone(CareerDataProcessor._parse_salary_bounds("$1.2M - $800"))
+        self.assertIsNone(CareerDataProcessor._parse_salary_bounds("$50K/hr"))
+        self.assertIsNone(CareerDataProcessor._parse_salary_bounds("$50K - $70/hr"))
+
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$1 - $1.5M"),
+            (1_000_000.0, 1_500_000.0),
+        )
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$50/hr - $100K/yr"),
+            (100_000.0, 100_000.0),
+        )
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$50K/yr - $70/hr"),
+            (50_000.0, 140_000.0),
+        )
+        self.assertEqual(CareerDataProcessor._parse_salary_bounds("$50/h"), (100_000.0, 100_000.0))
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$25 - $35 an hour"),
+            (50_000.0, 70_000.0),
+        )
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$1.5K - $2K per month"),
+            (18_000.0, 24_000.0),
+        )
+        self.assertEqual(CareerDataProcessor._parse_salary_bounds("$5000/mo"), (60_000.0, 60_000.0))
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$500 - $800 per month"),
+            (6_000.0, 9_600.0),
+        )
+
+        not_hourly_df = pd.DataFrame([
+            {"Salary Estimate": "Competitive (not hourly)", "min_salary": 100, "max_salary": 120},
+        ])
+        self.assertFalse(bool(CareerDataProcessor._is_hourly_series(not_hourly_df).iloc[0]))
+
+    @staticmethod
+    def _load_hack_module():
+        class _DummyContext:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        class _SessionState(dict):
+            def __getattr__(self, name):
+                if name in self:
+                    return self[name]
+                raise AttributeError(name)
+
+            def __setattr__(self, name, value):
+                self[name] = value
+
+        st_mod = types.ModuleType("streamlit")
+        st_mod.session_state = _SessionState()
+        st_mod.set_page_config = MagicMock()
+        st_mod.sidebar = _DummyContext()
+        st_mod.title = MagicMock()
+        st_mod.radio = MagicMock(return_value="Login")
+        st_mod.text_input = MagicMock(return_value="")
+        st_mod.button = MagicMock(return_value=False)
+        st_mod.success = MagicMock()
+        st_mod.error = MagicMock()
+        st_mod.warning = MagicMock()
+        st_mod.pyplot = MagicMock()
+        st_mod.tabs = MagicMock(return_value=(_DummyContext(), _DummyContext()))
+        st_mod.expander = MagicMock(return_value=_DummyContext())
+
+        boto3_mod = types.ModuleType("boto3")
+        boto3_mod.client = MagicMock()
+
+        botocore_mod = types.ModuleType("botocore")
+        botocore_exc = types.ModuleType("botocore.exceptions")
+        botocore_exc.BotoCoreError = type("BotoCoreError", (Exception,), {})
+        botocore_exc.ClientError = type("ClientError", (Exception,), {})
+
+        created_axes = []
+
+        def _fake_subplots(*args, **kwargs):
+            fig_mock, ax_mock = MagicMock(), MagicMock()
+            created_axes.append(ax_mock)
+            return fig_mock, ax_mock
+
+        plt_mod = types.ModuleType("matplotlib.pyplot")
+        plt_mod.subplots = MagicMock(side_effect=_fake_subplots)
+        plt_mod.close = MagicMock()
+        plt_mod.created_axes = created_axes
+        mpl_mod = types.ModuleType("matplotlib")
+        mpl_mod.pyplot = plt_mod
+
+        sns_mod = types.ModuleType("seaborn")
+        sns_mod.boxplot = MagicMock()
+        sns_mod.barplot = MagicMock()
+
+        stubs = {
+            "streamlit": st_mod,
+            "boto3": boto3_mod,
+            "botocore": botocore_mod,
+            "botocore.exceptions": botocore_exc,
+            "matplotlib": mpl_mod,
+            "matplotlib.pyplot": plt_mod,
+            "seaborn": sns_mod,
+        }
+        hack_path = Path(__file__).resolve().parent.parent / "hack.py"
+        with patch.dict(sys.modules, stubs):
+            spec = importlib.util.spec_from_file_location("hack_under_test", hack_path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        return module, st_mod, plt_mod, sns_mod
+
+    def test_hack_auth_uses_salted_pbkdf2_and_validates_inputs(self):
+        hack, st_mod, _, _ = self._load_hack_module()
+        self.assertFalse(hack.create_account("", "secret123"))
+        self.assertFalse(hack.create_account("   ", "secret123"))
+        self.assertFalse(hack.create_account("alice", ""))
+        self.assertFalse(hack.login("", "secret123"))
+
+        self.assertTrue(hack.create_account(" alice ", "s3cr3t!"))
+        self.assertTrue(hack.create_account("bob", "s3cr3t!"))
+        self.assertFalse(hack.create_account("alice", "other"))
+
+        alice_hash = st_mod.session_state.users_db["alice"]["password_hash"]
+        bob_hash = st_mod.session_state.users_db["bob"]["password_hash"]
+        self.assertIn(":", alice_hash)
+        self.assertNotEqual(alice_hash, bob_hash)
+
+        self.assertFalse(hack.login("alice", "wrong"))
+        self.assertTrue(hack.login(" alice ", "s3cr3t!"))
+        self.assertEqual(st_mod.session_state.current_user, "alice")
+
+        st_mod.session_state.users_db["bad"] = {"password_hash": "not-hex-salt", "profile_complete": False}
+        self.assertFalse(hack.login("bad", "anything"))
+
+    def test_hack_chart_helpers_duplicate_index_education_fallback_and_cleanup(self):
+        hack, st_mod, plt_mod, sns_mod = self._load_hack_module()
+
+        dup_loc_df = pd.DataFrame(
+            [
+                {"Location": "Austin, TX", "avg_salary": 100.0},
+                {"Location": "Austin, TX", "avg_salary": 120.0},
+            ],
+            index=[0, 0],
+        )
+        hack.location_salary_comparison({"location": "Austin, TX"}, dup_loc_df)
+        plotted_df = sns_mod.boxplot.call_args.kwargs["data"]
+        self.assertEqual(len(plotted_df), 2)
+        plt_mod.close.assert_called()
+
+        plt_mod.close.reset_mock()
+        edu_df = pd.DataFrame([
+            {"education": " Master's ", "Salary Estimate": "$100K-$120K"},
+            {"education": "master's", "Salary Estimate": "$120K-$140K"},
+        ])
+        captured_series = []
+
+        def _fake_plot(series_self, *args, **kwargs):
+            captured_series.append(series_self.copy())
+
+        with patch.object(pd.Series, "plot", _fake_plot):
+            hack.education_salary_comparison({"education": "Master's"}, edu_df)
+        self.assertEqual(len(captured_series), 1)
+        self.assertEqual(captured_series[0].to_dict(), {"Master's": 120000.0})
+        st_mod.pyplot.assert_called()
+        plt_mod.close.assert_called_once()
+
+        st_mod.pyplot.reset_mock()
+        plt_mod.close.reset_mock()
+        hack.education_salary_comparison({"education": "Unknown"}, edu_df)
+        st_mod.pyplot.assert_not_called()
+
+        plt_mod.close.reset_mock()
+        hack.skill_assessment_radar(
+            {"current_role": "Data Scientist", "skills": [" Python ", "RStudio", "Apache Spark", "Amazon Web Services"]},
+            hack.df,
+        )
+        ax = plt_mod.created_axes[-1]
+        user_plot_y = ax.plot.call_args_list[0].args[1]
+        self.assertEqual(user_plot_y[:4], [8, 6, 7, 9])
+        plt_mod.close.assert_called_once()
 
 
 if __name__ == "__main__":

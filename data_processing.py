@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import re
 from typing import Any, ClassVar
@@ -18,14 +19,26 @@ class CareerDataProcessor:
         {"-1", "-1.0", "unknown", "-", "--", "n/a", "none", "null", ""}
     )
     _INVALID_SKILL_TOKENS: ClassVar[frozenset[str]] = frozenset({"n/a", "na", "none", "null"})
+    _UNIT_TOKEN_PATTERN = (
+        r"(?:/\s*(?:h(?:ou)?r|h|mo(?:nth)?|yr|year)\b"
+        r"|(?:per|an?)\s+(?:h(?:ou)?r|mo(?:nth)?|yr|year)\b)"
+    )
     _SALARY_RANGE_RE = re.compile(
-        r"(?<!-)\$\s*(\d[\d,]*(?:\.\d+)?)\s*([kKmM])?"
-        r"(?:\s*(?:/\s*(?:h(?:ou)?r|yr|year)|per\s+(?:h(?:ou)?r|yr|year)))?"
-        r"(?:\s*(?:-|to|–|—)\s*\$?\s*(\d[\d,]*(?:\.\d+)?)\s*([kKmM])?)?",
+        rf"(?<!-)\$\s*(\d[\d,]*(?:\.\d+)?)\s*([kKmM])?"
+        rf"(?:\s*({_UNIT_TOKEN_PATTERN}))?"
+        rf"(?:\s*(?:-|to|–|—)\s*\$?\s*(\d[\d,]*(?:\.\d+)?)\s*([kKmM])?"
+        rf"(?:\s*({_UNIT_TOKEN_PATTERN}))?)?",
         re.IGNORECASE,
     )
     _NEGATIVE_DOLLAR_RE = re.compile(r"(?:^|:)\s*-\s*\$|\$-|(?:-|to|–|—)\s*-\s*\$")
-    _HOURLY_MARKER_RE = re.compile(r"(?:\bper\s*h(?:ou)?r\b|/\s*h(?:ou)?r\b|\bhourly\b)", re.IGNORECASE)
+    _HOURLY_MARKER_RE = re.compile(
+        r"(?<!not\s)(?:\b(?:per|an?)\s*h(?:ou)?r\b|/\s*h(?:ou)?r\b|/\s*h\b|\bhourly\b)",
+        re.IGNORECASE,
+    )
+    _MONTHLY_MARKER_RE = re.compile(
+        r"(?<!not\s)(?:\bper\s*mo(?:nth)?\b|/\s*mo(?:nth)?\b|\bmonthly\b)",
+        re.IGNORECASE,
+    )
     _REMOTE_LOCATION_RE = re.compile(
         r"^(?:remote(?:\s*[-–(/].*)?|work\s+from\s+home|wfh|telecommute|anywhere)$",
         re.IGNORECASE,
@@ -33,6 +46,7 @@ class CareerDataProcessor:
     _ANNUAL_MULTIPLIER = 1000.0
     _MILLION_MULTIPLIER = 1_000_000.0
     _HOURS_PER_YEAR = 2000.0
+    _MONTHS_PER_YEAR = 12.0
 
     _SKILL_PATTERNS: ClassVar[dict[str, re.Pattern[str]]] = {
         "Python": re.compile(r"\bpython\b", re.IGNORECASE),
@@ -144,27 +158,82 @@ class CareerDataProcessor:
         counts = cls._clean_categorical_series(series).value_counts().head(top_n)
         return {str(k): int(v) for k, v in counts.items()}
 
+    @staticmethod
+    def _is_missing_scalar(value: Any) -> bool:
+        """Returns True for missing scalars and non-scalar containers."""
+        if value is None or isinstance(value, (list, tuple, set, dict)):
+            return True
+        try:
+            missing = pd.isna(value)
+        except (TypeError, ValueError):
+            return True
+        if isinstance(missing, bool):
+            return missing
+        try:
+            return bool(missing)
+        except ValueError:
+            return True
+
+    @staticmethod
+    def _is_finite_positive(value: Any) -> bool:
+        """Returns True when value is a finite real number strictly greater than zero."""
+        if isinstance(value, bool):
+            return False
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return False
+        return math.isfinite(num) and num > 0
+
     @classmethod
-    def _scale_salary_component(cls, value: float, suffix: str | None, is_hourly: bool) -> float | None:
-        """Converts a numeric salary token into annualized dollars."""
-        if value <= 0:
+    def _classify_unit_token(cls, unit_token: str | None) -> str | None:
+        """Maps a captured unit phrase to 'hourly', 'monthly', 'annual', or None."""
+        if not unit_token:
             return None
+        if cls._HOURLY_MARKER_RE.search(unit_token):
+            return "hourly"
+        if cls._MONTHLY_MARKER_RE.search(unit_token):
+            return "monthly"
+        return "annual"
+
+    @classmethod
+    def _scale_salary_component(
+        cls,
+        value: float,
+        suffix: str | None,
+        is_hourly: bool,
+        is_monthly: bool = False,
+    ) -> float | None:
+        """Converts a numeric salary token into annualized dollars."""
+        if not math.isfinite(value) or value <= 0:
+            return None
+        if suffix and is_hourly:
+            return None
+
+        scaled: float | None = None
         if suffix:
             unit = suffix.lower()
             if unit == "k":
-                return value * cls._ANNUAL_MULTIPLIER
-            if unit == "m":
-                return value * cls._MILLION_MULTIPLIER
-        if is_hourly:
-            return value * cls._HOURS_PER_YEAR
-        if value >= cls._ANNUAL_MULTIPLIER:
-            return value
-        return None
+                scaled = value * cls._ANNUAL_MULTIPLIER
+            elif unit == "m":
+                scaled = value * cls._MILLION_MULTIPLIER
+            if scaled is not None and is_monthly:
+                scaled *= cls._MONTHS_PER_YEAR
+        elif is_hourly:
+            scaled = value * cls._HOURS_PER_YEAR
+        elif is_monthly:
+            scaled = value * cls._MONTHS_PER_YEAR
+        elif value >= cls._ANNUAL_MULTIPLIER:
+            scaled = value
+
+        if scaled is None or not math.isfinite(scaled) or scaled <= 0:
+            return None
+        return scaled
 
     @classmethod
     def _parse_salary_bounds(cls, estimate: Any) -> tuple[float, float] | None:
-        """Parses annual ($K, $M, full $) or hourly ($/hr) salary range strings into annual dollar bounds."""
-        if pd.isna(estimate):
+        """Parses annual ($K, $M, full $), monthly ($/mo), or hourly ($/hr) salary strings into annual bounds."""
+        if cls._is_missing_scalar(estimate):
             return None
 
         text = str(estimate).strip()
@@ -175,22 +244,61 @@ class CareerDataProcessor:
         if not match:
             return None
 
-        raw_low, suf_low, raw_high, suf_high = match.groups()
+        raw_low, suf_low, unit_low_raw, raw_high, suf_high, unit_high_raw = match.groups()
         val_low = float(raw_low.replace(",", ""))
-        is_hourly = bool(cls._HOURLY_MARKER_RE.search(text))
+        if not math.isfinite(val_low) or val_low <= 0:
+            return None
+
+        unit_low = cls._classify_unit_token(unit_low_raw)
+        unit_high = cls._classify_unit_token(unit_high_raw)
+        fallback_unit: str | None = None
+        if cls._HOURLY_MARKER_RE.search(text):
+            fallback_unit = "hourly"
+        elif cls._MONTHLY_MARKER_RE.search(text):
+            fallback_unit = "monthly"
 
         if raw_high is None:
-            scaled = cls._scale_salary_component(val_low, suf_low, is_hourly)
+            resolved_unit = unit_low or fallback_unit
+            scaled = cls._scale_salary_component(
+                val_low,
+                suf_low,
+                is_hourly=resolved_unit == "hourly",
+                is_monthly=resolved_unit == "monthly",
+            )
             return (scaled, scaled) if scaled is not None else None
 
         val_high = float(raw_high.replace(",", ""))
-        if suf_low is None and suf_high is not None and val_low < cls._ANNUAL_MULTIPLIER:
-            suf_low = suf_high
-        elif suf_high is None and suf_low is not None and val_high < cls._ANNUAL_MULTIPLIER:
-            suf_high = suf_low
+        if not math.isfinite(val_high) or val_high <= 0:
+            return None
 
-        scaled_low = cls._scale_salary_component(val_low, suf_low, is_hourly)
-        scaled_high = cls._scale_salary_component(val_high, suf_high, is_hourly)
+        resolved_low_unit = unit_low or unit_high or fallback_unit
+        resolved_high_unit = unit_high or unit_low or fallback_unit
+        same_unit = resolved_low_unit == resolved_high_unit
+
+        if same_unit:
+            if suf_low is None and suf_high is not None and val_low < cls._ANNUAL_MULTIPLIER:
+                if suf_high.lower() == "k" or val_low <= val_high:
+                    suf_low = suf_high
+            elif (
+                suf_high is None
+                and suf_low is not None
+                and suf_low.lower() == "k"
+                and val_high < cls._ANNUAL_MULTIPLIER
+            ):
+                suf_high = suf_low
+
+        scaled_low = cls._scale_salary_component(
+            val_low,
+            suf_low,
+            is_hourly=resolved_low_unit == "hourly",
+            is_monthly=resolved_low_unit == "monthly",
+        )
+        scaled_high = cls._scale_salary_component(
+            val_high,
+            suf_high,
+            is_hourly=resolved_high_unit == "hourly",
+            is_monthly=resolved_high_unit == "monthly",
+        )
         if scaled_low is None or scaled_high is None:
             return None
         return (min(scaled_low, scaled_high), max(scaled_low, scaled_high))
@@ -355,12 +463,16 @@ class CareerDataProcessor:
                 continue
 
             mult = cls._HOURS_PER_YEAR if bool(hourly_flag) else cls._ANNUAL_MULTIPLIER
-            if pd.notna(lo_val) and pd.notna(hi_val) and lo_val > 0 and hi_val > 0:
-                bounds_list.append((min(float(lo_val), float(hi_val)) * mult, max(float(lo_val), float(hi_val)) * mult))
-                continue
-            if pd.notna(avg_val) and avg_val > 0:
+            if cls._is_finite_positive(lo_val) and cls._is_finite_positive(hi_val):
+                scaled_lo = min(float(lo_val), float(hi_val)) * mult
+                scaled_hi = max(float(lo_val), float(hi_val)) * mult
+                if math.isfinite(scaled_lo) and math.isfinite(scaled_hi):
+                    bounds_list.append((scaled_lo, scaled_hi))
+                    continue
+            if cls._is_finite_positive(avg_val):
                 annual = float(avg_val) * mult
-                bounds_list.append((annual, annual))
+                if math.isfinite(annual):
+                    bounds_list.append((annual, annual))
 
         return bounds_list
 
@@ -432,7 +544,7 @@ class CareerDataProcessor:
     @classmethod
     def _normalize_location(cls, value: Any) -> str | None:
         """Normalizes location strings, consolidating remote work variants and filtering placeholders."""
-        if pd.isna(value):
+        if cls._is_missing_scalar(value):
             return None
         text = " ".join(str(value).strip().split())
         if not text or text.lower() in cls._INVALID_PLACEHOLDERS:
@@ -509,8 +621,10 @@ class CareerDataProcessor:
 
         if "avg_salary" in normalized.columns:
             numeric_salaries = pd.to_numeric(normalized["avg_salary"], errors="coerce")
-            numeric_salaries = numeric_salaries.where(numeric_salaries > 0)
-            annual_salaries = numeric_salaries * multipliers
+            valid_avg = numeric_salaries.map(cls._is_finite_positive)
+            annual_salaries = (numeric_salaries.where(valid_avg) * multipliers).where(
+                lambda s: s.map(lambda v: cls._is_finite_positive(v))
+            )
 
         if "Salary Estimate" in normalized.columns:
             missing_mask = annual_salaries.isna()
@@ -525,12 +639,13 @@ class CareerDataProcessor:
             if missing_mask.any():
                 min_nums = pd.to_numeric(normalized.loc[missing_mask, "min_salary"], errors="coerce")
                 max_nums = pd.to_numeric(normalized.loc[missing_mask, "max_salary"], errors="coerce")
-                valid_minmax = min_nums.notna() & max_nums.notna() & (min_nums > 0) & (max_nums > 0)
+                valid_minmax = min_nums.map(cls._is_finite_positive) & max_nums.map(cls._is_finite_positive)
                 if valid_minmax.any():
                     valid_idx = min_nums[valid_minmax].index
-                    annual_salaries.loc[valid_idx] = (
+                    computed = (
                         (min_nums.loc[valid_idx] + max_nums.loc[valid_idx]) / 2.0
                     ) * multipliers.loc[valid_idx]
+                    annual_salaries.loc[valid_idx] = computed.where(computed.map(cls._is_finite_positive))
 
         return pd.Series(annual_salaries.to_numpy(), index=role_data.index, dtype="float64")
 
