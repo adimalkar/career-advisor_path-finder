@@ -770,6 +770,137 @@ class TestCareerDataProcessor(unittest.TestCase):
         self.assertEqual(user_plot_y[:4], [8, 6, 7, 9])
         plt_mod.close.assert_called_once()
 
+    def test_salary_suffix_boundaries_inverted_k_propagation_and_annual_guard(self):
+        # Trailing words starting with 'm'/'k' must not parse as million/thousand
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$2,500 monthly"),
+            (30_000.0, 30_000.0),
+        )
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$2,000 - $3,000 monthly"),
+            (24_000.0, 36_000.0),
+        )
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$5,000 min"),
+            (5_000.0, 5_000.0),
+        )
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$10,000 max"),
+            (10_000.0, 10_000.0),
+        )
+
+        # K suffix propagation must not blow up when val_low > val_high
+        self.assertIsNone(CareerDataProcessor._parse_salary_bounds("$500 - $1.2K"))
+        self.assertIsNone(CareerDataProcessor._parse_salary_bounds("$100K - $50"))
+        self.assertIsNone(CareerDataProcessor._parse_salary_bounds("$120 - $80K"))
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$500 - $1.5K per month"),
+            (6_000.0, 18_000.0),
+        )
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$80 - $120K"),
+            (80_000.0, 120_000.0),
+        )
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$80K - $120"),
+            (80_000.0, 120_000.0),
+        )
+
+        # Parenthesized negatives, plural hourly tokens, and word-bounded 'to'
+        self.assertIsNone(CareerDataProcessor._parse_salary_bounds("(- $50K)"))
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$20/hrs - $30/hrs"),
+            (40_000.0, 60_000.0),
+        )
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$25/hours"),
+            (50_000.0, 50_000.0),
+        )
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$100K total"),
+            (100_000.0, 100_000.0),
+        )
+
+        # Explicit annual unit text suppresses hourly inference for avg_salary fallback
+        mixed_df = pd.DataFrame([
+            {"Salary Estimate": "$50/hr - $100K/yr", "avg_salary": 100.0},
+            {"Salary Estimate": "$50K/yr - $70/hr", "avg_salary": 95.0},
+            {"Salary Estimate": "$100K/yr (hourly bonus)", "avg_salary": 100.0},
+            {"Salary Estimate": "$100K/yr", "avg_salary": 25.0, "hourly": 1},
+        ])
+        self.assertEqual(
+            CareerDataProcessor._is_hourly_series(mixed_df).tolist(),
+            [False, False, False, True],
+        )
+        self.assertEqual(
+            CareerDataProcessor._extract_annual_salaries(mixed_df).tolist(),
+            [100_000.0, 95_000.0, 100_000.0, 50_000.0],
+        )
+
+    def test_scikit_learn_space_variant_detected_in_job_description(self):
+        proc = self._processor_from_rows([
+            {
+                "Job Title": "Applied Scientist",
+                "Job Description": "Build models with Scikit learn and Pandas.",
+            }
+        ])
+        skills = proc.get_top_skills_for_role("Applied Scientist", top_n=5)
+        self.assertEqual(set(skills), {"Scikit-learn", "Pandas"})
+
+    def test_hack_charts_use_passed_dataframe_and_handle_none_skills(self):
+        hack, st_mod, plt_mod, sns_mod = self._load_hack_module()
+        custom_df = pd.DataFrame([
+            {
+                "Job Title": "Custom Role XYZ",
+                "Job Description": "Python and AWS",
+                "avg_salary": 150.0,
+            },
+            {
+                "Job Title": "Custom Role XYZ",
+                "Job Description": "SQL only",
+                "avg_salary": 100.0,
+            },
+        ])
+
+        st_mod.pyplot.reset_mock()
+        plt_mod.close.reset_mock()
+        hack.skill_assessment_radar(
+            {"current_role": "Custom Role XYZ", "skills": None},
+            custom_df,
+        )
+        ax = plt_mod.created_axes[-1]
+        industry_plot_y = ax.plot.call_args_list[1].args[1]
+        self.assertEqual(industry_plot_y[:5], [5.0, 0.0, 0.0, 5.0, 0.0])
+        st_mod.pyplot.assert_called_once()
+        plt_mod.close.assert_called_once()
+
+        st_mod.pyplot.reset_mock()
+        plt_mod.close.reset_mock()
+        sns_mod.barplot.reset_mock()
+        hack.skills_vs_salary(
+            {"current_role": "Custom Role XYZ", "skills": ["Python", "SQL"]},
+            custom_df,
+        )
+        plotted = sns_mod.barplot.call_args.kwargs["data"]
+        self.assertEqual(
+            dict(zip(plotted["Skill"], plotted["Average Salary ($)"])),
+            {"Python": 150_000.0, "SQL": 100_000.0},
+        )
+        st_mod.pyplot.assert_called_once()
+        plt_mod.close.assert_called_once()
+
+        st_mod.pyplot.reset_mock()
+        hack.skills_vs_salary(
+            {"current_role": "Custom Role XYZ", "skills": None},
+            custom_df,
+        )
+        st_mod.pyplot.assert_not_called()
+        hack.skills_vs_salary(
+            {"current_role": "Custom Role XYZ", "skills": ["Python"]},
+            None,
+        )
+        st_mod.pyplot.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

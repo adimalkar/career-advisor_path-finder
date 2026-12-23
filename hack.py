@@ -115,6 +115,13 @@ with st.sidebar:
             if st.button("Create Account"):
                 if create_account(username, password):
                     st.success("Account created! Please login.")
+                elif (
+                    not isinstance(username, str)
+                    or not username.strip()
+                    or not isinstance(password, str)
+                    or not password
+                ):
+                    st.error("Username and password are required")
                 else:
                     st.error("Username already exists")
     else:
@@ -232,7 +239,7 @@ def skill_assessment_radar(user_data, df):
     # User's skill proficiency levels (0-10 scale)
     user_skill_set = {
         CareerDataProcessor._normalize_skill_key(s)
-        for s in user_data.get('skills', [])
+        for s in (user_data.get('skills') or [])
         if isinstance(s, str) and s.strip()
     }
     user_skills = {
@@ -245,7 +252,7 @@ def skill_assessment_radar(user_data, df):
 
     # Filter dataset for matching job role (case-insensitive literal substring match)
     current_role = user_data.get('current_role') or ''
-    role_df = processor._filter_by_role(current_role)
+    role_df = CareerDataProcessor._filter_dataframe_by_role(df, current_role)
     if role_df.empty:
         st.warning("📢 No matching job postings found for your role to compute industry benchmarks.")
         return
@@ -366,13 +373,14 @@ def education_salary_comparison(user_data, df):
 
 
 def skills_vs_salary(user_data, df):
-    skills = user_data.get('skills', [])
-    if df.empty or not skills:
+    skills = user_data.get('skills') or []
+    if df is None or df.empty or not skills:
         st.warning("📢 Coming soon when sufficient data is available!")
         return
 
     current_role = user_data.get('current_role') or ''
-    impact = processor.get_skill_salary_impact(current_role, skills=skills)
+    role_df = CareerDataProcessor._filter_dataframe_by_role(df, current_role)
+    impact = CareerDataProcessor._compute_skill_salary_impact(role_df, skills=skills)
     chart_rows = [
         {"Skill": skill_name, "Average Salary ($)": metrics["with_skill_avg"]}
         for skill_name, metrics in impact.items()
