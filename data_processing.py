@@ -20,19 +20,24 @@ class CareerDataProcessor:
     )
     _INVALID_SKILL_TOKENS: ClassVar[frozenset[str]] = frozenset({"n/a", "na", "none", "null"})
     _UNIT_TOKEN_PATTERN = (
-        r"(?:/\s*(?:h(?:ou)?r|h|mo(?:nth)?|yr|year)\b"
-        r"|(?:per|an?)\s+(?:h(?:ou)?r|mo(?:nth)?|yr|year)\b)"
+        r"(?:/\s*(?:h(?:ou)?rs?|h|mo(?:nth)?|yr|year)\b"
+        r"|(?:per|an?)\s+(?:h(?:ou)?rs?|mo(?:nth)?|yr|year)\b)"
     )
     _SALARY_RANGE_RE = re.compile(
-        rf"(?<!-)\$\s*(\d[\d,]*(?:\.\d+)?)\s*([kKmM])?"
+        rf"(?<!-)\$\s*(\d[\d,]*(?:\.\d+)?)\s*(?:([kKmM])(?![A-Za-z]))?"
         rf"(?:\s*({_UNIT_TOKEN_PATTERN}))?"
-        rf"(?:\s*(?:-|to|–|—)\s*\$?\s*(\d[\d,]*(?:\.\d+)?)\s*([kKmM])?"
-        rf"(?:\s*({_UNIT_TOKEN_PATTERN}))?)?",
+        rf"(?:\s*(?:-|\bto\b|–|—)\s*\$?\s*(\d[\d,]*(?:\.\d+)?)"
+        rf"\s*(?:([kKmM])(?![A-Za-z]))?(?:\s*({_UNIT_TOKEN_PATTERN}))?)?",
         re.IGNORECASE,
     )
-    _NEGATIVE_DOLLAR_RE = re.compile(r"(?:^|:)\s*-\s*\$|\$-|(?:-|to|–|—)\s*-\s*\$")
+    _NEGATIVE_DOLLAR_RE = re.compile(r"(?:^|:|\()\s*-\s*\$|\$-|(?:-|to|–|—)\s*-\s*\$")
     _HOURLY_MARKER_RE = re.compile(
-        r"(?<!not\s)(?:\b(?:per|an?)\s*h(?:ou)?r\b|/\s*h(?:ou)?r\b|/\s*h\b|\bhourly\b)",
+        r"(?<!not\s)(?:\b(?:per|an?)\s*h(?:ou)?rs?\b"
+        r"|/\s*h(?:ou)?rs?\b|/\s*h\b|\bhourly\b)",
+        re.IGNORECASE,
+    )
+    _ANNUAL_UNIT_MARKER_RE = re.compile(
+        r"(?:/\s*(?:yr|year)\b|\b(?:per|an?)\s+(?:yr|year)\b|\bannual(?:ly)?\b)",
         re.IGNORECASE,
     )
     _MONTHLY_MARKER_RE = re.compile(
@@ -62,7 +67,7 @@ class CareerDataProcessor:
         "Tableau": re.compile(r"\btableau\b", re.IGNORECASE),
         "TensorFlow": re.compile(r"\btensorflow\b", re.IGNORECASE),
         "PyTorch": re.compile(r"\bpytorch\b", re.IGNORECASE),
-        "Scikit-learn": re.compile(r"\b(?:scikit-?learn|sklearn)\b", re.IGNORECASE),
+        "Scikit-learn": re.compile(r"\b(?:scikit[-\s]?learn|sklearn)\b", re.IGNORECASE),
         "Pandas": re.compile(r"\bpandas\b", re.IGNORECASE),
         "NumPy": re.compile(r"\bnumpy\b", re.IGNORECASE),
         "Java": re.compile(r"\bjava\b(?!\s*script)", re.IGNORECASE),
@@ -127,12 +132,15 @@ class CareerDataProcessor:
         """Converts a Series to string without triggering float64 fillna warnings."""
         return series.where(series.notna(), "").astype(str)
 
-    def _filter_by_role(self, role_title: str) -> pd.DataFrame:
+    @classmethod
+    def _filter_dataframe_by_role(
+        cls, df: pd.DataFrame | None, role_title: str
+    ) -> pd.DataFrame:
         """Filters rows by case-insensitive literal substring match on Job Title."""
         if (
-            self.df is None
-            or self.df.empty
-            or "Job Title" not in self.df.columns
+            df is None
+            or df.empty
+            or "Job Title" not in df.columns
             or not isinstance(role_title, str)
         ):
             return pd.DataFrame()
@@ -141,8 +149,14 @@ class CareerDataProcessor:
         if not query:
             return pd.DataFrame()
 
-        titles = self._as_str_series(self.df["Job Title"])
-        return self.df[titles.str.contains(query, case=False, na=False, regex=False)].reset_index(drop=True)
+        titles = cls._as_str_series(df["Job Title"])
+        return df[
+            titles.str.contains(query, case=False, na=False, regex=False)
+        ].reset_index(drop=True)
+
+    def _filter_by_role(self, role_title: str) -> pd.DataFrame:
+        """Filters rows by case-insensitive literal substring match on Job Title."""
+        return self._filter_dataframe_by_role(self.df, role_title)
 
     @classmethod
     def _clean_categorical_series(cls, series: pd.Series) -> pd.Series:
@@ -276,14 +290,19 @@ class CareerDataProcessor:
         same_unit = resolved_low_unit == resolved_high_unit
 
         if same_unit:
-            if suf_low is None and suf_high is not None and val_low < cls._ANNUAL_MULTIPLIER:
-                if suf_high.lower() == "k" or val_low <= val_high:
-                    suf_low = suf_high
+            if (
+                suf_low is None
+                and suf_high is not None
+                and val_low < cls._ANNUAL_MULTIPLIER
+                and val_low <= val_high
+            ):
+                suf_low = suf_high
             elif (
                 suf_high is None
                 and suf_low is not None
                 and suf_low.lower() == "k"
                 and val_high < cls._ANNUAL_MULTIPLIER
+                and val_low <= val_high
             ):
                 suf_high = suf_low
 
@@ -419,9 +438,10 @@ class CareerDataProcessor:
         if "hourly" in role_data.columns:
             is_hourly |= pd.to_numeric(role_data["hourly"], errors="coerce").eq(1)
         if "Salary Estimate" in role_data.columns:
-            is_hourly |= cls._as_str_series(role_data["Salary Estimate"]).str.contains(
-                cls._HOURLY_MARKER_RE, na=False
-            )
+            est_str = cls._as_str_series(role_data["Salary Estimate"])
+            has_hourly_text = est_str.str.contains(cls._HOURLY_MARKER_RE, na=False)
+            has_annual_text = est_str.str.contains(cls._ANNUAL_UNIT_MARKER_RE, na=False)
+            is_hourly |= has_hourly_text & ~has_annual_text
         return is_hourly
 
     @classmethod
@@ -718,22 +738,20 @@ class CareerDataProcessor:
             }
         return breakdown
 
-    def get_skill_salary_impact(
-        self, role_title: str, skills: list[str] | None = None
+    @classmethod
+    def _compute_skill_salary_impact(
+        cls, role_data: pd.DataFrame, skills: list[str] | None = None
     ) -> dict[str, dict[str, Any]]:
-        """
-        Measures annualized compensation differences for postings requiring each skill vs those without it.
-        """
-        role_data = self._filter_by_role(role_title)
+        """Computes skill salary impact metrics for a pre-filtered role DataFrame."""
         if role_data.empty:
             return {}
 
-        annual_salaries = self._extract_annual_salaries(role_data)
-        skill_masks = self._extract_skill_masks(role_data)
+        annual_salaries = cls._extract_annual_salaries(role_data)
+        skill_masks = cls._extract_skill_masks(role_data)
         if not skill_masks:
             return {}
 
-        masks_by_key = {self._normalize_skill_key(name): (name, mask) for name, mask in skill_masks.items()}
+        masks_by_key = {cls._normalize_skill_key(name): (name, mask) for name, mask in skill_masks.items()}
         if skills is None:
             selected = list(masks_by_key.values())
         else:
@@ -742,7 +760,7 @@ class CareerDataProcessor:
             for req in skills:
                 if not isinstance(req, str) or not req.strip():
                     continue
-                key = self._normalize_skill_key(req)
+                key = cls._normalize_skill_key(req)
                 if key in masks_by_key and key not in seen_keys:
                     seen_keys.add(key)
                     selected.append(masks_by_key[key])
@@ -764,6 +782,15 @@ class CareerDataProcessor:
                 "premium_pct": premium_pct,
             }
         return impact
+
+    def get_skill_salary_impact(
+        self, role_title: str, skills: list[str] | None = None
+    ) -> dict[str, dict[str, Any]]:
+        """
+        Measures annualized compensation differences for postings requiring each skill vs those without it.
+        """
+        role_data = self._filter_by_role(role_title)
+        return self._compute_skill_salary_impact(role_data, skills=skills)
 
     def get_company_profile_summary(self, role_title: str) -> dict[str, Any]:
         """
