@@ -901,6 +901,180 @@ class TestCareerDataProcessor(unittest.TestCase):
         )
         st_mod.pyplot.assert_not_called()
 
+    def test_nullable_dtypes_in_flags_do_not_crash_or_drop_rows(self):
+        nullable_df = pd.DataFrame({
+            "Job Title": ["Dev", "Dev", "Dev"],
+            "Rating": pd.Series([4.0, pd.NA, 5.0], dtype="Float64"),
+            "python_yn": pd.Series([1, pd.NA, 0], dtype="Int64"),
+            "hourly": pd.Series([1, pd.NA, 0], dtype="Int64"),
+            "employer_provided": pd.Series([1, pd.NA, 0], dtype="Int64"),
+            "avg_salary": pd.Series([50.0, 120.0, 100.0], dtype="Float64"),
+            "Salary Estimate": [
+                "$40-$60/hr (Employer est.)",
+                "$110K-$130K (Glassdoor est.)",
+                "$90K-$110K (Glassdoor est.)",
+            ],
+        })
+
+        masks = CareerDataProcessor._extract_skill_masks(nullable_df)
+        self.assertEqual(masks["Python"].dtype, bool)
+        self.assertEqual(masks["Python"].tolist(), [True, False, False])
+
+        is_hourly = CareerDataProcessor._is_hourly_series(nullable_df)
+        self.assertEqual(is_hourly.dtype, bool)
+        self.assertEqual(is_hourly.tolist(), [True, False, False])
+
+        proc = self._processor_from_rows([], columns=["Job Title"])
+        proc.df = nullable_df
+
+        impact = proc.get_skill_salary_impact("Dev", skills=["Python"])
+        self.assertEqual(
+            impact["Python"],
+            {
+                "job_count": 1,
+                "with_skill_avg": 100000.0,
+                "without_skill_avg": 110000.0,
+                "premium_pct": -9.09,
+            },
+        )
+
+        summary = proc.get_company_profile_summary("Dev")
+        self.assertEqual(summary["total_openings"], 3)
+        self.assertEqual(summary["rated_openings"], 2)
+        self.assertEqual(summary["avg_rating"], 4.5)
+        self.assertEqual(summary["employer_provided_salaries"], 1)
+        self.assertEqual(summary["glassdoor_estimated_salaries"], 2)
+
+    def test_non_scalar_values_in_skills_column_do_not_crash(self):
+        df = pd.DataFrame({
+            "Job Title": ["Data Engineer", "Data Engineer"],
+            "Skills": [["Python", "SQL"], None],
+            "Job Description": ["Requires AWS and Docker", "Requires SQL"],
+        })
+        masks = CareerDataProcessor._extract_skill_masks(df)
+        self.assertEqual(set(masks.keys()), {"AWS", "Docker", "SQL"})
+        self.assertEqual(masks["SQL"].tolist(), [False, True])
+        self.assertEqual(masks["AWS"].tolist(), [True, False])
+
+    def test_hack_auth_hardening_save_profile_and_none_df_charts(self):
+        hack, st_mod, _, _ = self._load_hack_module()
+
+        self.assertTrue(hack.create_account("alice", "s3cr3t!"))
+        stored = st_mod.session_state.users_db["alice"]["password_hash"]
+        salt_hex, digest_hex = stored.split(":", 1)
+
+        self.assertFalse(hack._verify_password(None, stored))
+        self.assertFalse(hack._verify_password("s3cr3t!", f":{digest_hex}"))
+        self.assertFalse(hack._verify_password("s3cr3t!", f"{salt_hex}:"))
+        bad_digest = "é" * len(digest_hex)
+        self.assertFalse(hack._verify_password("s3cr3t!", f"{salt_hex}:{bad_digest}"))
+        self.assertFalse(hack._verify_password("s3cr3t!", f"{salt_hex}:zzzz"))
+        self.assertTrue(hack._verify_password("s3cr3t!", stored))
+
+        # save_profile guards missing/unauthenticated current_user
+        self.assertFalse(
+            hack.save_profile(
+                "Data Scientist", 100000, "Remote", ["Python"], 3, "Master's"
+            )
+        )
+        self.assertTrue(hack.login("alice", "s3cr3t!"))
+        self.assertTrue(
+            hack.save_profile(
+                "Data Scientist", 100000, "Remote", ["Python"], 3, "Master's"
+            )
+        )
+        self.assertTrue(st_mod.session_state.users_db["alice"]["profile_complete"])
+
+        # Chart helpers handle df=None safely without AttributeError
+        st_mod.pyplot.reset_mock()
+        hack.location_salary_comparison({"location": "Austin, TX"}, None)
+        hack.education_salary_comparison({"education": "Master's"}, None)
+        st_mod.pyplot.assert_not_called()
+
+    def test_hack_logout_clears_user_profile_state(self):
+        class _DummyContext:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        class _SessionState(dict):
+            def __getattr__(self, name):
+                if name in self:
+                    return self[name]
+                raise AttributeError(name)
+
+            def __setattr__(self, name, value):
+                self[name] = value
+
+        st_mod = types.ModuleType("streamlit")
+        st_mod.session_state = _SessionState({
+            "users_db": {"alice": {"password_hash": "00:00", "profile_complete": True}},
+            "current_user": "alice",
+            "user_data": {"current_role": "Data Scientist", "current_salary": 150000},
+            "profile_role": "Data Scientist",
+            "profile_salary": 150000,
+            "profile_location": "Remote",
+            "profile_experience": 5,
+            "profile_skills": ["Python"],
+            "profile_education": "PhD",
+        })
+        st_mod.set_page_config = MagicMock()
+        st_mod.sidebar = _DummyContext()
+        st_mod.title = MagicMock()
+        st_mod.radio = MagicMock(return_value="Login")
+        st_mod.text_input = MagicMock(return_value="")
+        st_mod.button = MagicMock(side_effect=lambda label, *a, **kw: label == "Logout")
+        st_mod.selectbox = MagicMock(
+            side_effect=lambda label, options, index=0, **kw: options[index]
+        )
+        st_mod.number_input = MagicMock(return_value=150000)
+        st_mod.slider = MagicMock(return_value=5)
+        st_mod.multiselect = MagicMock(return_value=["Python"])
+        st_mod.success = MagicMock()
+        st_mod.error = MagicMock()
+        st_mod.warning = MagicMock()
+        st_mod.pyplot = MagicMock()
+        st_mod.rerun = MagicMock()
+        st_mod.tabs = MagicMock(return_value=(_DummyContext(), _DummyContext()))
+        st_mod.expander = MagicMock(return_value=_DummyContext())
+
+        boto3_mod = types.ModuleType("boto3")
+        boto3_mod.client = MagicMock()
+        botocore_mod = types.ModuleType("botocore")
+        botocore_exc = types.ModuleType("botocore.exceptions")
+        botocore_exc.BotoCoreError = type("BotoCoreError", (Exception,), {})
+        botocore_exc.ClientError = type("ClientError", (Exception,), {})
+        plt_mod = types.ModuleType("matplotlib.pyplot")
+        mpl_mod = types.ModuleType("matplotlib")
+        mpl_mod.pyplot = plt_mod
+        sns_mod = types.ModuleType("seaborn")
+
+        stubs = {
+            "streamlit": st_mod,
+            "boto3": boto3_mod,
+            "botocore": botocore_mod,
+            "botocore.exceptions": botocore_exc,
+            "matplotlib": mpl_mod,
+            "matplotlib.pyplot": plt_mod,
+            "seaborn": sns_mod,
+        }
+        hack_path = Path(__file__).resolve().parent.parent / "hack.py"
+        with patch.dict(sys.modules, stubs):
+            spec = importlib.util.spec_from_file_location("hack_logout_test", hack_path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+
+        self.assertIsNone(st_mod.session_state.current_user)
+        self.assertEqual(st_mod.session_state.user_data, {})
+        for key in (
+            "profile_role", "profile_salary", "profile_location",
+            "profile_experience", "profile_skills", "profile_education",
+        ):
+            self.assertNotIn(key, st_mod.session_state)
+        st_mod.rerun.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

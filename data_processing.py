@@ -334,7 +334,12 @@ class CareerDataProcessor:
         skill_masks: dict[str, pd.Series] = {}
         for col, skill_name in cls._BINARY_SKILL_COLUMNS.items():
             if col in role_data.columns:
-                skill_masks[skill_name] = pd.to_numeric(role_data[col], errors="coerce").eq(1)
+                skill_masks[skill_name] = (
+                    pd.to_numeric(role_data[col], errors="coerce")
+                    .eq(1)
+                    .fillna(False)
+                    .astype(bool)
+                )
 
         if "Job Description" in role_data.columns:
             descriptions = cls._as_str_series(role_data["Job Description"])
@@ -360,7 +365,7 @@ class CareerDataProcessor:
             has_skill_in_row = [False] * row_count
 
             for pos, raw_skills in enumerate(role_data["Skills"]):
-                if pd.isna(raw_skills):
+                if cls._is_missing_scalar(raw_skills):
                     continue
                 seen_in_row: set[str] = set()
                 for token in str(raw_skills).split(","):
@@ -436,7 +441,12 @@ class CareerDataProcessor:
         """Determines per-row hourly compensation flag from hourly column or Salary Estimate text."""
         is_hourly = pd.Series(False, index=role_data.index, dtype=bool)
         if "hourly" in role_data.columns:
-            is_hourly |= pd.to_numeric(role_data["hourly"], errors="coerce").eq(1)
+            is_hourly |= (
+                pd.to_numeric(role_data["hourly"], errors="coerce")
+                .eq(1)
+                .fillna(False)
+                .astype(bool)
+            )
         if "Salary Estimate" in role_data.columns:
             est_str = cls._as_str_series(role_data["Salary Estimate"])
             has_hourly_text = est_str.str.contains(cls._HOURLY_MARKER_RE, na=False)
@@ -825,7 +835,10 @@ class CareerDataProcessor:
         glassdoor_count = 0
         has_emp_col = "employer_provided" in role_data.columns
         emp_series = (
-            pd.to_numeric(role_data["employer_provided"], errors="coerce").eq(1)
+            pd.to_numeric(role_data["employer_provided"], errors="coerce")
+            .eq(1)
+            .fillna(False)
+            .astype(bool)
             if has_emp_col
             else pd.Series(False, index=role_data.index, dtype=bool)
         )
