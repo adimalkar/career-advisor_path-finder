@@ -42,15 +42,20 @@ def _hash_password(password, salt=None):
 
 
 def _verify_password(password, stored_hash):
-    if not isinstance(stored_hash, str) or ":" not in stored_hash:
+    if not isinstance(password, str) or not isinstance(stored_hash, str) or ":" not in stored_hash:
         return False
     salt_hex, expected_hex = stored_hash.split(":", 1)
+    if not salt_hex or not expected_hex:
+        return False
     try:
         salt_bytes = bytes.fromhex(salt_hex)
+        expected_bytes = bytes.fromhex(expected_hex)
     except ValueError:
         return False
-    actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_bytes, _PBKDF2_ITERATIONS).hex()
-    return hmac.compare_digest(actual, expected_hex)
+    if not salt_bytes or not expected_bytes:
+        return False
+    actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_bytes, _PBKDF2_ITERATIONS)
+    return hmac.compare_digest(actual, expected_bytes)
 
 
 def create_account(username, password):
@@ -81,6 +86,9 @@ def login(username, password):
 
 # Profile management
 def save_profile(role, salary, location, skills, experience, education):
+    current_user = st.session_state.current_user
+    if current_user is None or current_user not in st.session_state.users_db:
+        return False
     st.session_state.user_data = {
         "current_role": role,
         "current_salary": salary,
@@ -89,7 +97,8 @@ def save_profile(role, salary, location, skills, experience, education):
         "years_experience": experience,
         "education": education
     }
-    st.session_state.users_db[st.session_state.current_user]['profile_complete'] = True
+    st.session_state.users_db[current_user]['profile_complete'] = True
+    return True
 
 # App layout
 st.set_page_config(layout="wide", page_title="AI Career Navigator", page_icon="💼")
@@ -129,6 +138,12 @@ with st.sidebar:
         st.success(f"Welcome, {st.session_state.current_user}!")
         if st.button("Logout"):
             st.session_state.current_user = None
+            st.session_state.user_data = {}
+            for key in (
+                'profile_role', 'profile_salary', 'profile_location',
+                'profile_experience', 'profile_skills', 'profile_education',
+            ):
+                st.session_state.pop(key, None)
             st.rerun()
         
         # Profile edit form
@@ -312,7 +327,7 @@ def salary_projection(user_data):
 
 def location_salary_comparison(user_data, df):
     location = CareerDataProcessor._normalize_location(user_data.get('location'))
-    if df.empty or 'Location' not in df.columns or not location:
+    if df is None or df.empty or 'Location' not in df.columns or not location:
         st.warning("📢 Coming soon when sufficient data is available!")
         return
 
@@ -336,12 +351,15 @@ def location_salary_comparison(user_data, df):
 
 
 def education_salary_comparison(user_data, df):
+    if df is None or df.empty or 'education' not in df.columns:
+        st.warning("📢 Coming soon when sufficient data is available!")
+        return
     has_salary_col = (
         'avg_salary' in df.columns
         or 'Salary Estimate' in df.columns
         or ('min_salary' in df.columns and 'max_salary' in df.columns)
     )
-    if df.empty or 'education' not in df.columns or not has_salary_col:
+    if not has_salary_col:
         st.warning("📢 Coming soon when sufficient data is available!")
         return
     raw_education = user_data.get('education')
