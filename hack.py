@@ -73,14 +73,37 @@ def create_account(username, password):
     return True
 
 
+_PROFILE_WIDGET_KEYS = (
+    'profile_role', 'profile_salary', 'profile_location',
+    'profile_experience', 'profile_skills', 'profile_education',
+)
+
+
+def _clear_profile_widget_state():
+    for key in _PROFILE_WIDGET_KEYS:
+        st.session_state.pop(key, None)
+
+
+def _copy_profile_data(profile):
+    if not isinstance(profile, dict):
+        return {}
+    copied = dict(profile)
+    if isinstance(copied.get("skills"), list):
+        copied["skills"] = list(copied["skills"])
+    return copied
+
+
 def login(username, password):
     if not isinstance(username, str) or not isinstance(password, str):
         return False
     normalized_username = username.strip()
     if not normalized_username or normalized_username not in st.session_state.users_db:
         return False
-    if _verify_password(password, st.session_state.users_db[normalized_username]['password_hash']):
+    user_record = st.session_state.users_db[normalized_username]
+    if _verify_password(password, user_record['password_hash']):
         st.session_state.current_user = normalized_username
+        st.session_state.user_data = _copy_profile_data(user_record.get('profile'))
+        _clear_profile_widget_state()
         return True
     return False
 
@@ -89,14 +112,16 @@ def save_profile(role, salary, location, skills, experience, education):
     current_user = st.session_state.current_user
     if current_user is None or current_user not in st.session_state.users_db:
         return False
-    st.session_state.user_data = {
+    profile = {
         "current_role": role,
         "current_salary": salary,
         "location": location,
-        "skills": skills,
+        "skills": list(skills) if isinstance(skills, list) else skills,
         "years_experience": experience,
         "education": education
     }
+    st.session_state.user_data = _copy_profile_data(profile)
+    st.session_state.users_db[current_user]['profile'] = _copy_profile_data(profile)
     st.session_state.users_db[current_user]['profile_complete'] = True
     return True
 
@@ -139,11 +164,7 @@ with st.sidebar:
         if st.button("Logout"):
             st.session_state.current_user = None
             st.session_state.user_data = {}
-            for key in (
-                'profile_role', 'profile_salary', 'profile_location',
-                'profile_experience', 'profile_skills', 'profile_education',
-            ):
-                st.session_state.pop(key, None)
+            _clear_profile_widget_state()
             st.rerun()
         
         # Profile edit form
@@ -242,9 +263,10 @@ processor = CareerDataProcessor(data_path=file_path)
 df = processor.df
 
 # Ensure salary columns are numeric
-for col in ("min_salary", "max_salary", "avg_salary"):
-    if col in df.columns:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
+if df is not None:
+    for col in ("min_salary", "max_salary", "avg_salary"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
 
 
 def skill_assessment_radar(user_data, df):
@@ -470,14 +492,28 @@ else:
                     st.write(user_input)
 
                 # Generate response with context
+                raw_user_data = st.session_state.user_data
+                user_data = raw_user_data if isinstance(raw_user_data, dict) else {}
+                raw_salary = user_data.get('current_salary', 0)
+                is_numeric_salary = (
+                    isinstance(raw_salary, (int, float))
+                    and not isinstance(raw_salary, bool)
+                )
+                salary_str = f"${raw_salary:,}" if is_numeric_salary else str(raw_salary)
+                raw_skills = user_data.get('skills') or []
+                skills_str = (
+                    ', '.join(str(s) for s in raw_skills)
+                    if isinstance(raw_skills, (list, tuple, set))
+                    else str(raw_skills)
+                )
                 context = f"""
                 User Profile:
-                - Role: {st.session_state.user_data['current_role']}
-                - Salary: ${st.session_state.user_data['current_salary']:,}
-                - Location: {st.session_state.user_data['location']}
-                - Experience: {st.session_state.user_data['years_experience']} years
-                - Skills: {', '.join(st.session_state.user_data['skills'])}
-                - Education: {st.session_state.user_data['education']}
+                - Role: {user_data.get('current_role', 'Unknown')}
+                - Salary: {salary_str}
+                - Location: {user_data.get('location', 'Unknown')}
+                - Experience: {user_data.get('years_experience', 0)} years
+                - Skills: {skills_str}
+                - Education: {user_data.get('education', 'Unknown')}
                 """
 
                 prompt = f"""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
