@@ -30,7 +30,10 @@ class CareerDataProcessor:
         rf"\s*(?:([kKmM])(?![A-Za-z]))?(?:\s*({_UNIT_TOKEN_PATTERN}))?)?",
         re.IGNORECASE,
     )
-    _NEGATIVE_DOLLAR_RE = re.compile(r"(?:^|:|\()\s*-\s*\$|\$-|(?:-|to|–|—)\s*-\s*\$")
+    _NEGATIVE_DOLLAR_RE = re.compile(
+        r"(?:^|:|\()\s*-\s*\$|\$-|(?:-|to|–|—)\s*-\s*\$",
+        re.IGNORECASE,
+    )
     _HOURLY_MARKER_RE = re.compile(
         r"(?<!not\s)(?:\b(?:per|an?)\s*h(?:ou)?rs?\b"
         r"|/\s*h(?:ou)?rs?\b|/\s*h\b|\bhourly\b)",
@@ -41,7 +44,7 @@ class CareerDataProcessor:
         re.IGNORECASE,
     )
     _MONTHLY_MARKER_RE = re.compile(
-        r"(?<!not\s)(?:\bper\s*mo(?:nth)?\b|/\s*mo(?:nth)?\b|\bmonthly\b)",
+        r"(?<!not\s)(?:\bper\s*mo(?:nth)?\b|\ban?\s+mo(?:nth)?\b|/\s*mo(?:nth)?\b|\bmonthly\b)",
         re.IGNORECASE,
     )
     _REMOTE_LOCATION_RE = re.compile(
@@ -266,10 +269,11 @@ class CareerDataProcessor:
         unit_low = cls._classify_unit_token(unit_low_raw)
         unit_high = cls._classify_unit_token(unit_high_raw)
         fallback_unit: str | None = None
-        if cls._HOURLY_MARKER_RE.search(text):
-            fallback_unit = "hourly"
-        elif cls._MONTHLY_MARKER_RE.search(text):
-            fallback_unit = "monthly"
+        if not cls._ANNUAL_UNIT_MARKER_RE.search(text):
+            if cls._HOURLY_MARKER_RE.search(text):
+                fallback_unit = "hourly"
+            elif cls._MONTHLY_MARKER_RE.search(text):
+                fallback_unit = "monthly"
 
         if raw_high is None:
             resolved_unit = unit_low or fallback_unit

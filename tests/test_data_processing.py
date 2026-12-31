@@ -1075,6 +1075,195 @@ class TestCareerDataProcessor(unittest.TestCase):
             self.assertNotIn(key, st_mod.session_state)
         st_mod.rerun.assert_called_once()
 
+    def test_monthly_article_case_insensitive_negatives_and_annual_guard(self):
+        # Indefinite article monthly units must annualize by 12x, not default to annual
+        self.assertEqual(
+            CareerDataProcessor._classify_unit_token("a month"),
+            "monthly",
+        )
+        self.assertEqual(
+            CareerDataProcessor._classify_unit_token("a mo"),
+            "monthly",
+        )
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$5,000 a month"),
+            (60_000.0, 60_000.0),
+        )
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$500 a month"),
+            (6_000.0, 6_000.0),
+        )
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$3,000 - $4,000 a month"),
+            (36_000.0, 48_000.0),
+        )
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$1.5K - $2K a month"),
+            (18_000.0, 24_000.0),
+        )
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds("$5,000 a mo"),
+            (60_000.0, 60_000.0),
+        )
+
+        # Negative bounds with uppercase 'TO' must be rejected like lowercase 'to'
+        for invalid in ("$50K TO -$30K", "$50K TO - $30K", "$50k to -$30k"):
+            self.assertIsNone(CareerDataProcessor._parse_salary_bounds(invalid))
+
+        # Explicit annual markers must suppress monthly/hourly fallback units
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds(
+                "$100,000 - $120,000 annual (paid monthly)"
+            ),
+            (100_000.0, 120_000.0),
+        )
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds(
+                "$100,000 - $120,000 annually (paid monthly)"
+            ),
+            (100_000.0, 120_000.0),
+        )
+        self.assertEqual(
+            CareerDataProcessor._parse_salary_bounds(
+                "$100,000 - $120,000 annual (hourly bonus)"
+            ),
+            (100_000.0, 120_000.0),
+        )
+
+    def test_hack_login_restores_per_user_profile_and_isolates_users(self):
+        hack, st_mod, _, _ = self._load_hack_module()
+        self.assertTrue(hack.create_account("alice", "pw-alice"))
+        self.assertTrue(hack.create_account("bob", "pw-bob"))
+
+        self.assertTrue(hack.login("alice", "pw-alice"))
+        alice_skills = ["Python", "SQL"]
+        self.assertTrue(
+            hack.save_profile(
+                "Data Scientist", 140000, "Remote", alice_skills, 5, "Master's"
+            )
+        )
+        # Mutating caller list must not mutate persisted profile
+        alice_skills.append("Docker")
+        alice_profile = st_mod.session_state.users_db["alice"]["profile"]
+        self.assertEqual(alice_profile["skills"], ["Python", "SQL"])
+
+        # Seed stale profile widget keys and switch directly to bob without logout
+        st_mod.session_state["profile_role"] = "Data Scientist"
+        st_mod.session_state["profile_salary"] = 140000
+        self.assertTrue(hack.login("bob", "pw-bob"))
+        self.assertEqual(st_mod.session_state.current_user, "bob")
+        self.assertEqual(st_mod.session_state.user_data, {})
+        self.assertNotIn("profile_role", st_mod.session_state)
+        self.assertNotIn("profile_salary", st_mod.session_state)
+
+        # Save distinct profile for bob, simulate logout, then re-login as alice
+        self.assertTrue(
+            hack.save_profile(
+                "Data Analyst", 95000, "Austin, TX", ["Excel"], 2, "Bachelor's"
+            )
+        )
+        st_mod.session_state.current_user = None
+        st_mod.session_state.user_data = {}
+
+        self.assertTrue(hack.login("alice", "pw-alice"))
+        self.assertEqual(
+            st_mod.session_state.user_data,
+            {
+                "current_role": "Data Scientist",
+                "current_salary": 140000,
+                "location": "Remote",
+                "skills": ["Python", "SQL"],
+                "years_experience": 5,
+                "education": "Master's",
+            },
+        )
+        # Mutating active session user_data must not corrupt stored profile
+        st_mod.session_state.user_data["skills"].append("AWS")
+        self.assertEqual(alice_profile["skills"], ["Python", "SQL"])
+
+    def test_hack_chat_handles_empty_user_data_without_keyerror(self):
+        class _DummyContext:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        class _SessionState(dict):
+            def __getattr__(self, name):
+                if name in self:
+                    return self[name]
+                raise AttributeError(name)
+
+            def __setattr__(self, name, value):
+                self[name] = value
+
+        st_mod = types.ModuleType("streamlit")
+        st_mod.session_state = _SessionState({
+            "users_db": {"alice": {"password_hash": "00:00", "profile_complete": True}},
+            "current_user": "alice",
+            "user_data": {},
+        })
+        st_mod.set_page_config = MagicMock()
+        st_mod.sidebar = _DummyContext()
+        st_mod.title = MagicMock()
+        st_mod.radio = MagicMock(return_value="Login")
+        st_mod.text_input = MagicMock(return_value="")
+        st_mod.button = MagicMock(return_value=False)
+        st_mod.selectbox = MagicMock(
+            side_effect=lambda label, options, index=0, **kw: options[index]
+        )
+        st_mod.number_input = MagicMock(return_value=90000)
+        st_mod.slider = MagicMock(return_value=3)
+        st_mod.multiselect = MagicMock(return_value=["Python"])
+        st_mod.success = MagicMock()
+        st_mod.error = MagicMock()
+        st_mod.warning = MagicMock()
+        st_mod.header = MagicMock()
+        st_mod.write = MagicMock()
+        st_mod.chat_message = MagicMock(return_value=_DummyContext())
+        st_mod.chat_input = MagicMock(return_value="What should I learn next?")
+        st_mod.pyplot = MagicMock()
+        st_mod.tabs = MagicMock(return_value=(_DummyContext(), _DummyContext()))
+        st_mod.expander = MagicMock(return_value=_DummyContext())
+
+        fake_body = MagicMock()
+        fake_body.read.return_value = b'{"generation": "Focus on SQL and statistics."}'
+        fake_client = MagicMock()
+        fake_client.invoke_model.return_value = {"body": fake_body}
+
+        boto3_mod = types.ModuleType("boto3")
+        boto3_mod.client = MagicMock(return_value=fake_client)
+        botocore_mod = types.ModuleType("botocore")
+        botocore_exc = types.ModuleType("botocore.exceptions")
+        botocore_exc.BotoCoreError = type("BotoCoreError", (Exception,), {})
+        botocore_exc.ClientError = type("ClientError", (Exception,), {})
+        plt_mod = types.ModuleType("matplotlib.pyplot")
+        mpl_mod = types.ModuleType("matplotlib")
+        mpl_mod.pyplot = plt_mod
+        sns_mod = types.ModuleType("seaborn")
+
+        stubs = {
+            "streamlit": st_mod,
+            "boto3": boto3_mod,
+            "botocore": botocore_mod,
+            "botocore.exceptions": botocore_exc,
+            "matplotlib": mpl_mod,
+            "matplotlib.pyplot": plt_mod,
+            "seaborn": sns_mod,
+        }
+        hack_path = Path(__file__).resolve().parent.parent / "hack.py"
+        with patch.dict(sys.modules, stubs):
+            spec = importlib.util.spec_from_file_location("hack_chat_test", hack_path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+
+        fake_client.invoke_model.assert_called_once()
+        self.assertEqual(
+            st_mod.session_state.chat_history["alice"][-1],
+            {"role": "assistant", "content": "Focus on SQL and statistics."},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
